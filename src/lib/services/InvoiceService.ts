@@ -14,18 +14,10 @@ import {
   getAddressLines,
   type ReceiptSettings,
 } from "@/lib/receipt-settings";
+import { escapeHtml, sanitizeHttpUrl } from "@/lib/security";
 import logoUrl from "@/assets/logo.png";
 
 export { STORE };
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
 
 // ─── HELPERS ─────────────────────────────────────────────────────────────────
 export function fmtDate(d: string): string {
@@ -50,12 +42,13 @@ const _logoCache = new Map<string, string>();
 
 /** Original logo base64 (PNG) — used for PDF and PNG invoices (color preserved) */
 export async function getLogoBase64(customLogoUrl?: string): Promise<string | null> {
-  const targetUrl = customLogoUrl?.trim() || logoUrl;
+  const safeCustom = customLogoUrl?.trim() ? sanitizeHttpUrl(customLogoUrl) : "";
+  const targetUrl = safeCustom || logoUrl;
   const cached = _logoCache.get(targetUrl);
   if (cached) return cached;
 
   try {
-    if (customLogoUrl?.trim()) {
+    if (safeCustom) {
       const pngDataUrl = await imageUrlToPngDataUrl(targetUrl);
       if (pngDataUrl) {
         _logoCache.set(targetUrl, pngDataUrl);
@@ -97,7 +90,8 @@ const _thermalLogoCache = new Map<string, string>();
 import thermalLogoUrl from "@/assets/logo-thermal.png";
 
 export async function getThermalLogoBase64(customLogoUrl?: string): Promise<string | null> {
-  const targetUrl = customLogoUrl?.trim() || thermalLogoUrl;
+  const safeCustom = customLogoUrl?.trim() ? sanitizeHttpUrl(customLogoUrl) : "";
+  const targetUrl = safeCustom || thermalLogoUrl;
   const cached = _thermalLogoCache.get(targetUrl);
   if (cached) return cached;
   try {
@@ -162,9 +156,8 @@ export async function getThermalLogoBase64(customLogoUrl?: string): Promise<stri
     const dataUrl = outCanvas.toDataURL("image/png");
     _thermalLogoCache.set(targetUrl, dataUrl);
     return dataUrl;
-  } catch (err) {
-    console.warn("[InvoiceService] Thermal logo processing failed:", err);
-    return customLogoUrl?.trim() ? getThermalLogoBase64() : null;
+  } catch {
+    return safeCustom ? getThermalLogoBase64() : null;
   }
 }
 

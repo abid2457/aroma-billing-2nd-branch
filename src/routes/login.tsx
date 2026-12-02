@@ -5,6 +5,11 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { AuthProvider, useAuth } from "@/lib/auth";
+import {
+  clearAuthFailures,
+  getRateLimitRemainingSeconds,
+  recordAuthFailure,
+} from "@/lib/security";
 import logoImg from "@/assets/logo.png";
 import barakahLogo from "@/assets/barakah-logo.png";
 
@@ -15,7 +20,7 @@ export const Route = createFileRoute("/login")({
 
 function LoginInner() {
   const navigate = useNavigate();
-  const { signIn, signUp, resetPassword } = useAuth();
+  const { signIn, signUp, resetPassword, allowPublicSignup } = useAuth();
   const [email, setEmail] = useState("");
   const [pwd, setPwd] = useState("");
   const [error, setError] = useState("");
@@ -27,22 +32,51 @@ function LoginInner() {
     e.preventDefault();
     setError("");
     setMessage("");
+
+    const rlKey = mode === "forgot" ? "reset" : "login";
+    const waitSec = getRateLimitRemainingSeconds(rlKey);
+    if (waitSec > 0) {
+      setError(`Too many attempts. Please wait ${waitSec} seconds before trying again.`);
+      return;
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+      setError("Please enter a valid email address.");
+      return;
+    }
+
+    if (mode === "signup" && pwd.length < 8) {
+      setError("Password must be at least 8 characters.");
+      return;
+    }
+
     setLoading(true);
 
     if (mode === "forgot") {
-      const { error: err } = await resetPassword(email);
+      const { error: err } = await resetPassword(normalizedEmail);
       setLoading(false);
-      if (err) { setError(err); return; }
-      setMessage("Password reset link sent to your email.");
+      recordAuthFailure("reset", 3, 2 * 60_000);
+      if (err) { setError("Unable to process password reset right now."); return; }
+      setMessage("If that account exists, a password reset link has been sent.");
       return;
     }
 
     const fn = mode === "login" ? signIn : signUp;
-    const { error: err } = await fn(email, pwd);
+    const { error: err } = await fn(normalizedEmail, pwd);
     setLoading(false);
-    if (err) { setError(err); return; }
+    if (err) {
+      const res = recordAuthFailure("login", 5, 5 * 60_000);
+      setError(
+        res.locked
+          ? "Too many failed sign-in attempts. Locked for 5 minutes."
+          : err,
+      );
+      return;
+    }
+    clearAuthFailures("login");
     if (mode === "signup") { setMessage("Account created! Check your email to confirm."); return; }
-    navigate({ to: "/" });
+    navigate({ to: "/", replace: true });
   };
 
   return (
@@ -103,7 +137,7 @@ function LoginInner() {
                     <button type="button" onClick={() => setMode("forgot")} className="text-xs font-medium text-primary hover:underline">Forgot password?</button>
                   )}
                 </div>
-                <Input id="pwd" type="password" placeholder="••••••••" value={pwd} onChange={(e) => setPwd(e.target.value)} className="h-11 rounded-xl" required minLength={6} />
+                <Input id="pwd" type="password" placeholder="••••••••" value={pwd} onChange={(e) => setPwd(e.target.value)} className="h-11 rounded-xl" required minLength={mode === "signup" ? 8 : 6} />
               </div>
             )}
           </div>
@@ -111,13 +145,15 @@ function LoginInner() {
             {loading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
             {mode === "login" ? "Sign in" : mode === "signup" ? "Create account" : "Send reset link"}
           </Button>
-          <p className="text-center text-xs text-muted-foreground">
-            {mode === "login" ? (
-              <>Don't have an account? <button type="button" onClick={() => { setMode("signup"); setError(""); setMessage(""); }} className="font-medium text-foreground hover:underline">Sign up</button></>
-            ) : (
-              <>Already have an account? <button type="button" onClick={() => { setMode("login"); setError(""); setMessage(""); }} className="font-medium text-foreground hover:underline">Sign in</button></>
-            )}
-          </p>
+          {(allowPublicSignup || mode !== "login") && (
+            <p className="text-center text-xs text-muted-foreground">
+              {mode === "login" ? (
+                <>Don't have an account? <button type="button" onClick={() => { setMode("signup"); setError(""); setMessage(""); }} className="font-medium text-foreground hover:underline">Sign up</button></>
+              ) : (
+                <>Already have an account? <button type="button" onClick={() => { setMode("login"); setError(""); setMessage(""); }} className="font-medium text-foreground hover:underline">Sign in</button></>
+              )}
+            </p>
+          )}
         </form>
 
         {/* Mobile footer */}

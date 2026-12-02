@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { useAuth } from "@/lib/auth";
 import { useNotifications, type Notification } from "@/lib/notifications";
+import { sanitizeSearchTerm } from "@/lib/security";
 import { supabase } from "@/lib/supabase";
 
 // ─── GLOBAL SEARCH ───
@@ -20,10 +21,11 @@ function useGlobalSearch() {
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   const search = useCallback(async (term: string) => {
-    if (term.length < 2) { setResults([]); return; }
+    const clean = sanitizeSearchTerm(term);
+    if (clean.length < 2) { setResults([]); return; }
     setLoading(true);
     try {
-      const s = `%${term}%`;
+      const s = `%${clean}%`;
       const [cust, prod, purch] = await Promise.all([
         supabase.from("customers").select("id, customer_name, phone_number").or(`customer_name.ilike.${s},phone_number.ilike.${s}`).limit(5),
         supabase.from("products").select("id, product_name, category, selling_price").ilike("product_name", s).limit(5),

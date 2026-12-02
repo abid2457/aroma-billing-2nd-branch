@@ -1,18 +1,21 @@
 import { supabase } from "./supabase";
+import { sanitizeSearchTerm, sanitizeText } from "./security";
 import { getISTDateBoundaries } from "./types";
 import type { Customer, Product, ProductVariant, Purchase, PurchaseItem, Category } from "./types";
 
 // ─── CUSTOMERS ───
 export async function fetchCustomers(search?: string): Promise<Customer[]> {
   let q = supabase.from("customers").select("*").order("created_at", { ascending: false });
-  if (search) q = q.or(`customer_name.ilike.%${search}%,phone_number.ilike.%${search}%`);
+  const clean = search ? sanitizeSearchTerm(search) : "";
+  if (clean) q = q.or(`customer_name.ilike.%${clean}%,phone_number.ilike.%${clean}%`);
   const { data, error } = await q;
   if (error) throw error;
   return data ?? [];
 }
 
 export async function fetchCustomerByPhone(phone: string): Promise<Customer | null> {
-  const { data } = await supabase.from("customers").select("*").eq("phone_number", phone).maybeSingle();
+  const clean = sanitizeText(phone, 30);
+  const { data } = await supabase.from("customers").select("*").eq("phone_number", clean).maybeSingle();
   return data;
 }
 
@@ -20,7 +23,9 @@ export async function searchCustomers(
   term: string,
   limit = 10
 ): Promise<Customer[]> {
-  const s = `%${term.trim()}%`;
+  const clean = sanitizeSearchTerm(term);
+  if (!clean) return [];
+  const s = `%${clean}%`;
   const { data, error } = await supabase
     .from("customers")
     .select("*")
@@ -32,7 +37,14 @@ export async function searchCustomers(
 }
 
 export async function createCustomer(c: Omit<Customer, "id" | "created_at">) {
-  const { data, error } = await supabase.from("customers").insert(c).select().single();
+  const sanitized = {
+    customer_name: sanitizeText(c.customer_name, 120),
+    phone_number: sanitizeText(c.phone_number, 30),
+    email: c.email ? sanitizeText(c.email, 120) : null,
+    address: c.address ? sanitizeText(c.address, 300, true) : null,
+    notes: c.notes ? sanitizeText(c.notes, 500, true) : null,
+  };
+  const { data, error } = await supabase.from("customers").insert(sanitized).select().single();
   if (error) throw error;
   return data;
 }
@@ -94,11 +106,11 @@ export async function fetchProducts(search?: string): Promise<Product[]> {
       .from("products")
       .select("*, product_variants(*)")
       .order("created_at", { ascending: false });
-    if (search) q = q.or(`product_name.ilike.%${search}%,category.ilike.%${search}%`);
+    const clean = search ? sanitizeSearchTerm(search) : "";
+    if (clean) q = q.or(`product_name.ilike.%${clean}%,category.ilike.%${clean}%`);
     const { data, error } = await q;
     // If product_variants table doesn't exist yet, fall back to simple fetch
     if (error) {
-      console.warn("[fetchProducts] variant join failed, falling back:", error.message);
       return fetchProductsSimple(search);
     }
     return (data ?? []) as Product[];
@@ -109,7 +121,8 @@ export async function fetchProducts(search?: string): Promise<Product[]> {
 
 export async function fetchProductsSimple(search?: string): Promise<Product[]> {
   let q = supabase.from("products").select("*").order("created_at", { ascending: false });
-  if (search) q = q.or(`product_name.ilike.%${search}%`);
+  const clean = search ? sanitizeSearchTerm(search) : "";
+  if (clean) q = q.or(`product_name.ilike.%${clean}%`);
   const { data, error } = await q;
   if (error) throw error;
   return data ?? [];
@@ -715,7 +728,7 @@ export async function fetchRecentCustomers(limit = 6) {
 export async function verifyAdminPasscode(code: string): Promise<boolean> {
   try {
     const { data, error } = await supabase.rpc("verify_admin_passcode", { input_passcode: code });
-    if (error) { console.error("[verifyAdminPasscode]", error.message); return false; }
+    if (error) return false;
     return data === true;
   } catch { return false; }
 }

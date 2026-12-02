@@ -1,5 +1,10 @@
 import { supabase } from "./supabase";
 import { STORE } from "./store";
+import {
+  sanitizeHttpUrl,
+  sanitizeText,
+  verifyImageMagicBytes,
+} from "./security";
 
 export interface ReceiptSettings {
   shop_name: string;
@@ -50,15 +55,26 @@ export function normalizeReceiptSettings(
   const defaults = getDefaultReceiptSettings();
   if (!row) return defaults;
 
+  const shopName = sanitizeText(row.shop_name, 120) || defaults.shop_name;
+  const logoUrl = row.logo_url ? sanitizeHttpUrl(row.logo_url) : "";
+  const address =
+    row.address !== undefined
+      ? sanitizeText(row.address, 400, true)
+      : defaults.address;
+  const contactNumber = sanitizeText(row.contact_number, 40);
+  const email = sanitizeText(row.email, 120);
+  const gstNumber = sanitizeText(row.gst_number, 40);
+  const footerMessage =
+    sanitizeText(row.footer_message, 200) || defaults.footer_message;
+
   return {
-    shop_name: (row.shop_name ?? "").trim() || defaults.shop_name,
-    logo_url: (row.logo_url ?? "").trim(),
-    address: row.address !== undefined ? row.address.trim() : defaults.address,
-    contact_number: (row.contact_number ?? "").trim(),
-    email: (row.email ?? "").trim(),
-    gst_number: (row.gst_number ?? "").trim(),
-    footer_message:
-      (row.footer_message ?? "").trim() || defaults.footer_message,
+    shop_name: shopName,
+    logo_url: logoUrl,
+    address,
+    contact_number: contactNumber,
+    email,
+    gst_number: gstNumber,
+    footer_message: footerMessage,
     updated_at: row.updated_at,
   };
 }
@@ -155,6 +171,10 @@ export async function uploadCompanyLogo(file: File): Promise<string> {
   }
   if (file.size > MAX_LOGO_BYTES) {
     throw new Error("Logo file must be smaller than 2 MB.");
+  }
+  const validMagic = await verifyImageMagicBytes(file);
+  if (!validMagic) {
+    throw new Error("Invalid image file content. Please upload a real PNG, JPG, or WEBP image.");
   }
 
   const path = `logos/company-logo.${ext}`;

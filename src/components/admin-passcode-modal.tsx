@@ -4,6 +4,11 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { verifyAdminPasscode } from "@/lib/data";
+import {
+  clearAuthFailures,
+  getRateLimitRemainingSeconds,
+  recordAuthFailure,
+} from "@/lib/security";
 
 interface Props {
   open: boolean;
@@ -47,16 +52,27 @@ export function AdminPasscodeModal({ open, onCancel, onVerified }: Props) {
   }, [open]);
 
   const verify = async () => {
+    const waitSec = getRateLimitRemainingSeconds("passcode");
+    if (waitSec > 0) {
+      setError(`Too many attempts. Please wait ${waitSec} seconds and try again.`);
+      return;
+    }
     if (!code.trim()) { setError("Please enter the passcode."); return; }
     setLoading(true);
     setError("");
     const ok = await verifyAdminPasscode(code.trim());
     setLoading(false);
     if (ok) {
+      clearAuthFailures("passcode");
       setCode("");
       onVerified();
     } else {
-      setError("Incorrect passcode. Please try again.");
+      const rl = recordAuthFailure("passcode", 5, 5 * 60_000);
+      setError(
+        rl.locked
+          ? "Too many incorrect attempts. Locked for 5 minutes."
+          : "Incorrect passcode. Please try again.",
+      );
       setCode("");                         // clear field so user re-enters cleanly
       if (inputRef.current) {
         inputRef.current.value = "";       // also clear DOM value directly

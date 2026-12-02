@@ -83,17 +83,36 @@ function PublicInvoicePage() {
       setLoading(true);
       setError(null);
       try {
-        // Fetch public receipt settings in parallel with invoice lookup
-        const [loadedSettings, purchaseRes] = await Promise.all([
+        // Fetch public receipt settings in parallel with strict single-invoice RPC lookup
+        const [loadedSettings, rpcRes] = await Promise.all([
           fetchReceiptSettings(true),
-          supabase
-            .from("purchases")
-            .select("invoice_number, purchase_date, total_amount, overall_discount, payment_method, notes, customer_id, customers(customer_name, phone_number)")
-            .eq("invoice_number", invoiceNumber)
-            .single(),
+          supabase.rpc("get_public_invoice", { p_invoice_number: invoiceNumber }),
         ]);
         setReceiptSettings(loadedSettings);
-        const { data: purchase, error: pErr } = purchaseRes;
+
+        if (!rpcRes.error) {
+          const payload = rpcRes.data as InvoiceData | null;
+          if (!payload) {
+            setError("not_found");
+          } else {
+            setInvoice(payload);
+          }
+          setLoading(false);
+          return;
+        }
+
+        // Fallback only when get_public_invoice RPC has not been deployed yet (PGRST202)
+        if (rpcRes.error.code !== "PGRST202") {
+          setError("fetch_error");
+          setLoading(false);
+          return;
+        }
+
+        const { data: purchase, error: pErr } = await supabase
+          .from("purchases")
+          .select("invoice_number, purchase_date, total_amount, overall_discount, payment_method, notes, customer_id, customers(customer_name, phone_number)")
+          .eq("invoice_number", invoiceNumber)
+          .single();
 
         if (pErr || !purchase) {
           setError("not_found");

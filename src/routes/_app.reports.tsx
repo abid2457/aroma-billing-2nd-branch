@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import type { DateRange } from "react-day-picker";
+import { escapeHtml } from "@/lib/security";
 import {
   Download,
   FileSpreadsheet,
@@ -599,26 +600,31 @@ function ReportsPage() {
     let csv = `AromaHut Perfumes — ${tab.charAt(0).toUpperCase() + tab.slice(1)} Report\n`;
     csv += `Period: ${periodLabel}\nDate Range: ${dateRangeLabel}\nGenerated: ${new Date().toLocaleString("en-IN")}\n\n`;
 
+    const csvSafe = (val: unknown) => {
+      const s = String(val ?? "").replace(/"/g, '""');
+      return /^[=+\-@\t\r]/.test(s) ? `"'${s}"` : `"${s}"`;
+    };
+
     if (tab === "overview") {
       csv += `Metric,Value\nRevenue,${stats.revenue}\nOrders,${stats.orders}\nAvg Order,${stats.avgOrder}\nCustomers,${stats.customers}\nRepeat Customers,${stats.repeatCustomers}\n\n`;
       csv += "Date,Revenue,Orders\n";
-      chartData.forEach(d => { csv += `${d.label},${d.revenue},${d.orders}\n`; });
+      chartData.forEach(d => { csv += `${csvSafe(d.label)},${d.revenue},${d.orders}\n`; });
       csv += "\nPayment Collection Summary\nPayment Method,Amount\n";
-      Object.entries(paymentSummary).forEach(([k, v]) => { csv += `${k},${v}\n`; });
+      Object.entries(paymentSummary).forEach(([k, v]) => { csv += `${csvSafe(k)},${v}\n`; });
     } else if (tab === "payments") {
       csv += "Invoice,Customer,Date,Method,Amount\n";
       paymentTxns.forEach(t => {
         const method = t.method === "UPI" && t.upiAccount
           ? `UPI (${t.upiAccount.replace("upi_", "UPI ")})`
           : t.method;
-        csv += `"${t.invoice}","${t.customer}",${t.date},${method},${t.amount}\n`;
+        csv += `${csvSafe(t.invoice)},${csvSafe(t.customer)},${csvSafe(t.date)},${csvSafe(method)},${t.amount}\n`;
       });
     } else if (tab === "products") {
       csv += "Product,Revenue,Units Sold,Orders\n";
-      topProducts.forEach(p => { csv += `"${p.name}",${p.revenue},${p.qty},${p.orders}\n`; });
+      topProducts.forEach(p => { csv += `${csvSafe(p.name)},${p.revenue},${p.qty},${p.orders}\n`; });
     } else {
       csv += "Customer,Phone,Total Spent,Orders,Avg Order,Last Purchase\n";
-      topCustomers.forEach(c => { csv += `"${c.name}",${c.phone},${c.total},${c.count},${c.avg},${c.last}\n`; });
+      topCustomers.forEach(c => { csv += `${csvSafe(c.name)},${csvSafe(c.phone)},${c.total},${c.count},${c.avg},${csvSafe(c.last)}\n`; });
     }
     download(csv, `aromahut_${tab}_${exportFilename}.csv`, "text/csv");
   };
@@ -630,21 +636,21 @@ function ReportsPage() {
       td{padding:8px;border:1px solid #ddd}
       h1{color:#8B5E3C}h2{color:#666;font-size:14px}
     </style></head><body>`;
-    html += `<h1>AromaHut Perfumes — ${tab.charAt(0).toUpperCase() + tab.slice(1)} Report</h1>`;
-    html += `<h2>Period: ${periodLabel} | ${dateRangeLabel} | Generated: ${new Date().toLocaleString("en-IN")}</h2>`;
+    html += `<h1>AromaHut Perfumes — ${escapeHtml(tab.charAt(0).toUpperCase() + tab.slice(1))} Report</h1>`;
+    html += `<h2>Period: ${escapeHtml(periodLabel)} | ${escapeHtml(dateRangeLabel)} | Generated: ${escapeHtml(new Date().toLocaleString("en-IN"))}</h2>`;
     html += "<table>";
 
     if (tab === "products") {
       html += "<tr><th>#</th><th>Product</th><th>Revenue</th><th>Units Sold</th><th>Orders</th></tr>";
-      topProducts.forEach((p, i) => { html += `<tr><td>${i+1}</td><td>${p.name}</td><td>₹${p.revenue.toLocaleString("en-IN")}</td><td>${p.qty}</td><td>${p.orders}</td></tr>`; });
+      topProducts.forEach((p, i) => { html += `<tr><td>${i+1}</td><td>${escapeHtml(p.name)}</td><td>₹${p.revenue.toLocaleString("en-IN")}</td><td>${p.qty}</td><td>${p.orders}</td></tr>`; });
     } else if (tab === "customers") {
       html += "<tr><th>#</th><th>Customer</th><th>Phone</th><th>Total Spent</th><th>Orders</th><th>Avg Order</th></tr>";
-      topCustomers.forEach((c, i) => { html += `<tr><td>${i+1}</td><td>${c.name}</td><td>${c.phone}</td><td>₹${c.total.toLocaleString("en-IN")}</td><td>${c.count}</td><td>₹${c.avg.toLocaleString("en-IN")}</td></tr>`; });
+      topCustomers.forEach((c, i) => { html += `<tr><td>${i+1}</td><td>${escapeHtml(c.name)}</td><td>${escapeHtml(c.phone)}</td><td>₹${c.total.toLocaleString("en-IN")}</td><td>${c.count}</td><td>₹${c.avg.toLocaleString("en-IN")}</td></tr>`; });
     } else if (tab === "payments") {
       html += "<tr><th>#</th><th>Invoice</th><th>Customer</th><th>Date</th><th>Method</th><th>Amount</th></tr>";
       paymentTxns.forEach((t, i) => {
         const method = t.method === "UPI" && t.upiAccount ? `UPI (${t.upiAccount.replace("upi_", "UPI ")})` : t.method;
-        html += `<tr><td>${i+1}</td><td>${t.invoice}</td><td>${t.customer}</td><td>${t.date.slice(0,10)}</td><td>${method}</td><td>₹${t.amount.toLocaleString("en-IN")}</td></tr>`;
+        html += `<tr><td>${i+1}</td><td>${escapeHtml(t.invoice)}</td><td>${escapeHtml(t.customer)}</td><td>${escapeHtml(t.date.slice(0,10))}</td><td>${escapeHtml(method)}</td><td>₹${t.amount.toLocaleString("en-IN")}</td></tr>`;
       });
     } else {
       html += "<tr><th>Metric</th><th>Value</th></tr>";
@@ -653,10 +659,10 @@ function ReportsPage() {
       html += `<tr><td>Avg Order</td><td>₹${stats.avgOrder.toLocaleString("en-IN")}</td></tr>`;
       html += `<tr><td>Customers</td><td>${stats.customers}</td></tr>`;
       html += "<tr><td colspan='2'><b>Payment Collection Summary</b></td></tr>";
-      Object.entries(paymentSummary).forEach(([k, v]) => { html += `<tr><td>${k}</td><td>₹${v.toLocaleString("en-IN")}</td></tr>`; });
+      Object.entries(paymentSummary).forEach(([k, v]) => { html += `<tr><td>${escapeHtml(k)}</td><td>₹${v.toLocaleString("en-IN")}</td></tr>`; });
       html += "<tr><td colspan='2'><b>Revenue & Orders Trend</b></td></tr>";
       html += "<tr><th>Date</th><th>Revenue</th><th>Orders</th></tr>";
-      chartData.forEach(d => { html += `<tr><td>${d.label}</td><td>₹${d.revenue.toLocaleString("en-IN")}</td><td>${d.orders}</td></tr>`; });
+      chartData.forEach(d => { html += `<tr><td>${escapeHtml(d.label)}</td><td>₹${d.revenue.toLocaleString("en-IN")}</td><td>${d.orders}</td></tr>`; });
     }
     html += "</table></body></html>";
     download(html, `aromahut_${tab}_${exportFilename}.xls`, "application/vnd.ms-excel");
@@ -665,38 +671,38 @@ function ReportsPage() {
   const exportPDF = () => {
     const printWindow = window.open("", "_blank");
     if (!printWindow) return;
-    let content = `<html><head><title>AromaHut Report — ${periodLabel}</title>
+    let content = `<html><head><title>AromaHut Report — ${escapeHtml(periodLabel)}</title>
       <style>body{font-family:sans-serif;padding:20px}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #ddd;padding:8px;text-align:left}th{background:#f5f0eb}h1{color:#8B5E3C}h2{color:#666;font-size:14px}</style>
     </head><body>`;
-    content += `<h1>AromaHut Perfumes — ${tab.charAt(0).toUpperCase() + tab.slice(1)} Report</h1>`;
-    content += `<h2>Period: ${periodLabel} | ${dateRangeLabel}</h2>`;
-    content += `<h2>Generated: ${new Date().toLocaleString("en-IN")}</h2>`;
+    content += `<h1>AromaHut Perfumes — ${escapeHtml(tab.charAt(0).toUpperCase() + tab.slice(1))} Report</h1>`;
+    content += `<h2>Period: ${escapeHtml(periodLabel)} | ${escapeHtml(dateRangeLabel)}</h2>`;
+    content += `<h2>Generated: ${escapeHtml(new Date().toLocaleString("en-IN"))}</h2>`;
 
     if (tab === "overview") {
       content += `<table><tr><th>Revenue</th><th>Orders</th><th>Avg Order</th><th>Customers</th></tr>`;
       content += `<tr><td>₹${stats.revenue.toLocaleString("en-IN")}</td><td>${stats.orders}</td><td>₹${stats.avgOrder.toLocaleString("en-IN")}</td><td>${stats.customers}</td></tr></table>`;
       if (Object.keys(paymentSummary).length > 0) {
         content += `<h2>Payment Collection Summary</h2><table><tr><th>Method</th><th>Amount</th></tr>`;
-        Object.entries(paymentSummary).forEach(([k, v]) => { content += `<tr><td>${k}</td><td>₹${v.toLocaleString("en-IN")}</td></tr>`; });
+        Object.entries(paymentSummary).forEach(([k, v]) => { content += `<tr><td>${escapeHtml(k)}</td><td>₹${v.toLocaleString("en-IN")}</td></tr>`; });
         content += "</table>";
       }
       content += `<h2>Revenue & Orders Trend</h2><table><tr><th>Date</th><th>Revenue</th><th>Orders</th></tr>`;
-      chartData.forEach(d => { content += `<tr><td>${d.label}</td><td>₹${d.revenue.toLocaleString("en-IN")}</td><td>${d.orders}</td></tr>`; });
+      chartData.forEach(d => { content += `<tr><td>${escapeHtml(d.label)}</td><td>₹${d.revenue.toLocaleString("en-IN")}</td><td>${d.orders}</td></tr>`; });
       content += "</table>";
     } else if (tab === "payments") {
       content += `<table><tr><th>#</th><th>Invoice</th><th>Customer</th><th>Date</th><th>Method</th><th>Amount</th></tr>`;
       paymentTxns.forEach((t, i) => {
         const method = t.method === "UPI" && t.upiAccount ? `UPI (${t.upiAccount.replace("upi_", "UPI ")})` : t.method;
-        content += `<tr><td>${i+1}</td><td>${t.invoice}</td><td>${t.customer}</td><td>${new Date(t.date).toLocaleDateString("en-IN")}</td><td>${method}</td><td>₹${t.amount.toLocaleString("en-IN")}</td></tr>`;
+        content += `<tr><td>${i+1}</td><td>${escapeHtml(t.invoice)}</td><td>${escapeHtml(t.customer)}</td><td>${escapeHtml(new Date(t.date).toLocaleDateString("en-IN"))}</td><td>${escapeHtml(method)}</td><td>₹${t.amount.toLocaleString("en-IN")}</td></tr>`;
       });
       content += "</table>";
     } else if (tab === "products") {
       content += `<table><tr><th>#</th><th>Product</th><th>Revenue</th><th>Units</th><th>Orders</th></tr>`;
-      topProducts.forEach((p, i) => { content += `<tr><td>${i+1}</td><td>${p.name}</td><td>₹${p.revenue.toLocaleString("en-IN")}</td><td>${p.qty}</td><td>${p.orders}</td></tr>`; });
+      topProducts.forEach((p, i) => { content += `<tr><td>${i+1}</td><td>${escapeHtml(p.name)}</td><td>₹${p.revenue.toLocaleString("en-IN")}</td><td>${p.qty}</td><td>${p.orders}</td></tr>`; });
       content += "</table>";
     } else {
       content += `<table><tr><th>#</th><th>Customer</th><th>Phone</th><th>Total Spent</th><th>Orders</th><th>Avg Order</th></tr>`;
-      topCustomers.forEach((c, i) => { content += `<tr><td>${i+1}</td><td>${c.name}</td><td>${c.phone}</td><td>₹${c.total.toLocaleString("en-IN")}</td><td>${c.count}</td><td>₹${c.avg.toLocaleString("en-IN")}</td></tr>`; });
+      topCustomers.forEach((c, i) => { content += `<tr><td>${i+1}</td><td>${escapeHtml(c.name)}</td><td>${escapeHtml(c.phone)}</td><td>₹${c.total.toLocaleString("en-IN")}</td><td>${c.count}</td><td>₹${c.avg.toLocaleString("en-IN")}</td></tr>`; });
       content += "</table>";
     }
     content += "</body></html>";
@@ -707,10 +713,12 @@ function ReportsPage() {
 
   const download = (content: string, filename: string, type: string) => {
     const blob = new Blob([content], { type });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = filename;
     a.click();
+    URL.revokeObjectURL(url);
   };
 
   // ── Render ────────────────────────────────────────────────────────────────

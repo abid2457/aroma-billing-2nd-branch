@@ -128,7 +128,7 @@ function SettingsPage() {
   };
 
   const changePassword = async () => {
-    if (newPwd.length < 6) { toast.error("Password must be at least 6 characters."); return; }
+    if (newPwd.length < 8) { toast.error("Password must be at least 8 characters."); return; }
     if (newPwd !== confirmPwd) { toast.error("Passwords do not match."); return; }
     setChangingPwd(true);
     const { error } = await supabase.auth.updateUser({ password: newPwd });
@@ -430,6 +430,7 @@ function SettingsPage() {
                   <iframe
                     title="Thermal Receipt Preview"
                     srcDoc={previewHtml}
+                    sandbox=""
                     className="h-[520px] w-full border-0 bg-white"
                   />
                 </div>

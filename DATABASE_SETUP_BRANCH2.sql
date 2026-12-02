@@ -190,7 +190,7 @@ ALTER TABLE purchase_edit_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE product_variants ENABLE ROW LEVEL SECURITY;
 
--- ─── Customers ───
+-- ─── Customers (strictly authenticated — public invoice QR uses get_public_invoice RPC) ───
 DROP POLICY IF EXISTS "Authenticated users can view customers" ON customers;
 DROP POLICY IF EXISTS "Authenticated users can insert customers" ON customers;
 DROP POLICY IF EXISTS "Authenticated users can update customers" ON customers;
@@ -200,7 +200,6 @@ CREATE POLICY "Authenticated users can view customers" ON customers FOR SELECT T
 CREATE POLICY "Authenticated users can insert customers" ON customers FOR INSERT TO authenticated WITH CHECK (true);
 CREATE POLICY "Authenticated users can update customers" ON customers FOR UPDATE TO authenticated USING (true) WITH CHECK (true);
 CREATE POLICY "Authenticated users can delete customers" ON customers FOR DELETE TO authenticated USING (true);
-CREATE POLICY "Public can view customers" ON customers FOR SELECT TO anon USING (true);
 
 -- ─── Products ───
 DROP POLICY IF EXISTS "Authenticated users can view products" ON products;
@@ -232,7 +231,6 @@ CREATE POLICY "Authenticated users can view purchases" ON purchases FOR SELECT T
 CREATE POLICY "Authenticated users can insert purchases" ON purchases FOR INSERT TO authenticated WITH CHECK (true);
 CREATE POLICY "Authenticated users can update purchases" ON purchases FOR UPDATE TO authenticated USING (true) WITH CHECK (true);
 CREATE POLICY "Authenticated users can delete purchases" ON purchases FOR DELETE TO authenticated USING (true);
-CREATE POLICY "Public can view purchases by invoice" ON purchases FOR SELECT TO anon USING (true);
 
 -- ─── Purchase Items ───
 DROP POLICY IF EXISTS "Authenticated users can view purchase_items" ON purchase_items;
@@ -244,7 +242,6 @@ CREATE POLICY "Authenticated users can view purchase_items" ON purchase_items FO
 CREATE POLICY "Authenticated users can insert purchase_items" ON purchase_items FOR INSERT TO authenticated WITH CHECK (true);
 CREATE POLICY "Authenticated users can update purchase_items" ON purchase_items FOR UPDATE TO authenticated USING (true) WITH CHECK (true);
 CREATE POLICY "Authenticated users can delete purchase_items" ON purchase_items FOR DELETE TO authenticated USING (true);
-CREATE POLICY "Public can view purchase items" ON purchase_items FOR SELECT TO anon USING (true);
 
 -- ─── Purchase Payments ───
 DROP POLICY IF EXISTS "Auth users can view purchase_payments" ON purchase_payments;
@@ -254,7 +251,6 @@ DROP POLICY IF EXISTS "Public can view purchase_payments" ON purchase_payments;
 CREATE POLICY "Auth users can view purchase_payments" ON purchase_payments FOR SELECT TO authenticated USING (true);
 CREATE POLICY "Auth users can insert purchase_payments" ON purchase_payments FOR INSERT TO authenticated WITH CHECK (true);
 CREATE POLICY "Auth users can delete purchase_payments" ON purchase_payments FOR DELETE TO authenticated USING (true);
-CREATE POLICY "Public can view purchase_payments" ON purchase_payments FOR SELECT TO anon USING (true);
 
 -- ─── Receipt Logs ───
 DROP POLICY IF EXISTS "Authenticated users can view receipt_logs" ON receipt_logs;
@@ -276,8 +272,82 @@ CREATE POLICY "variants_auth_all" ON product_variants FOR ALL TO authenticated U
 
 
 -- ─────────────────────────────────────────────────────────────────────────────
--- 4. FUNCTIONS (Admin Passcode Verification)
+-- 4. FUNCTIONS (Admin Passcode Verification & Public Single-Invoice Lookup)
 -- ─────────────────────────────────────────────────────────────────────────────
+
+CREATE OR REPLACE FUNCTION get_public_invoice(p_invoice_number TEXT)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_inv TEXT := TRIM(COALESCE(p_invoice_number, ''));
+  v_result JSONB;
+BEGIN
+  IF LENGTH(v_inv) < 4 OR LENGTH(v_inv) > 64 THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT jsonb_build_object(
+    'invoice_number', p.invoice_number,
+    'purchase_date', p.purchase_date,
+    'total_amount', p.total_amount,
+    'overall_discount', COALESCE(p.overall_discount, 0),
+    'payment_method', p.payment_method,
+    'notes', p.notes,
+    'customer_name', COALESCE(c.customer_name, 'Walk-in Customer'),
+    'customer_phone', COALESCE(c.phone_number, ''),
+    'items', COALESCE((
+      SELECT jsonb_agg(
+        jsonb_build_object(
+          'product_name', pi.product_name,
+          'variant_label', pi.variant_label,
+          'quantity', pi.quantity,
+          'unit_price', pi.unit_price,
+          'discount', COALESCE(pi.discount, 0),
+          'total', pi.total
+        )
+        ORDER BY pi.id ASC
+      )
+      FROM purchase_items pi
+      WHERE pi.purchase_id = p.id
+    ), '[]'::jsonb),
+    'payment_allocations', COALESCE((
+      SELECT jsonb_agg(
+        jsonb_build_object(
+          'payment_method', pp.payment_method,
+          'amount', pp.amount
+        )
+        ORDER BY pp.created_at ASC
+      )
+      FROM purchase_payments pp
+      WHERE pp.purchase_id = p.id
+    ), '[]'::jsonb)
+  )
+  INTO v_result
+  FROM purchases p
+  LEFT JOIN customers c ON c.id = p.customer_id
+  WHERE p.invoice_number = v_inv
+  LIMIT 1;
+
+  RETURN v_result;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION get_public_invoice(TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION get_public_invoice(TEXT) TO anon, authenticated;
+
+CREATE TABLE IF NOT EXISTS admin_auth_attempts (
+  user_id UUID PRIMARY KEY,
+  failed_count INT NOT NULL DEFAULT 0,
+  window_started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  locked_until TIMESTAMPTZ
+);
+
+ALTER TABLE admin_auth_attempts ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "deny_admin_auth_attempts" ON admin_auth_attempts;
+CREATE POLICY "deny_admin_auth_attempts" ON admin_auth_attempts FOR ALL USING (false);
 
 CREATE OR REPLACE FUNCTION verify_admin_passcode(input_passcode text)
 RETURNS boolean
@@ -286,20 +356,100 @@ SECURITY DEFINER
 SET search_path = public, extensions
 AS $$
 DECLARE
+  v_uid UUID := auth.uid();
   stored_hash text;
+  v_attempt admin_auth_attempts%ROWTYPE;
+  v_ok BOOLEAN := FALSE;
 BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Authentication required';
+  END IF;
+
+  IF input_passcode IS NULL OR LENGTH(TRIM(input_passcode)) = 0 OR LENGTH(input_passcode) > 64 THEN
+    RETURN FALSE;
+  END IF;
+
+  SELECT * INTO v_attempt
+  FROM admin_auth_attempts
+  WHERE user_id = v_uid
+  FOR UPDATE;
+
+  IF FOUND AND v_attempt.locked_until IS NOT NULL AND v_attempt.locked_until > now() THEN
+    RAISE EXCEPTION 'Too many failed passcode attempts. Please wait 15 minutes and try again.';
+  END IF;
+
   SELECT setting_value INTO stored_hash
   FROM settings WHERE setting_key = 'admin_edit_passcode';
   IF stored_hash IS NULL THEN RETURN FALSE; END IF;
-  RETURN (crypt(input_passcode, stored_hash) = stored_hash);
+
+  v_ok := (crypt(input_passcode, stored_hash) = stored_hash);
+  IF v_ok THEN
+    DELETE FROM admin_auth_attempts WHERE user_id = v_uid;
+    RETURN TRUE;
+  END IF;
+
+  IF NOT FOUND OR v_attempt.window_started_at < now() - INTERVAL '15 minutes' THEN
+    INSERT INTO admin_auth_attempts (user_id, failed_count, window_started_at, locked_until)
+    VALUES (v_uid, 1, now(), NULL)
+    ON CONFLICT (user_id) DO UPDATE
+      SET failed_count = 1, window_started_at = now(), locked_until = NULL;
+  ELSE
+    INSERT INTO admin_auth_attempts (user_id, failed_count, window_started_at, locked_until)
+    VALUES (
+      v_uid,
+      v_attempt.failed_count + 1,
+      v_attempt.window_started_at,
+      CASE WHEN v_attempt.failed_count + 1 >= 5 THEN now() + INTERVAL '15 minutes' ELSE NULL END
+    )
+    ON CONFLICT (user_id) DO UPDATE
+      SET failed_count = admin_auth_attempts.failed_count + 1,
+          locked_until = CASE
+            WHEN admin_auth_attempts.failed_count + 1 >= 5 THEN now() + INTERVAL '15 minutes'
+            ELSE NULL
+          END;
+  END IF;
+
+  RETURN FALSE;
 END;
 $$;
 
--- Default admin edit passcode: 5121 (change this value before or after setup!)
+REVOKE ALL ON FUNCTION verify_admin_passcode(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION verify_admin_passcode(text) FROM anon;
+GRANT EXECUTE ON FUNCTION verify_admin_passcode(text) TO authenticated;
+
+CREATE OR REPLACE FUNCTION change_admin_passcode(current_passcode TEXT, new_passcode TEXT)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_verified BOOLEAN;
+BEGIN
+  IF new_passcode IS NULL OR LENGTH(TRIM(new_passcode)) < 6 OR LENGTH(new_passcode) > 64 THEN
+    RAISE EXCEPTION 'New passcode must be between 6 and 64 characters.';
+  END IF;
+
+  v_verified := verify_admin_passcode(current_passcode);
+  IF NOT v_verified THEN RETURN FALSE; END IF;
+
+  INSERT INTO settings (setting_key, setting_value, updated_at)
+  VALUES ('admin_edit_passcode', crypt(TRIM(new_passcode), gen_salt('bf', 10)), now())
+  ON CONFLICT (setting_key) DO UPDATE
+    SET setting_value = crypt(TRIM(new_passcode), gen_salt('bf', 10)), updated_at = now();
+
+  RETURN TRUE;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION change_admin_passcode(TEXT, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION change_admin_passcode(TEXT, TEXT) FROM anon;
+GRANT EXECUTE ON FUNCTION change_admin_passcode(TEXT, TEXT) TO authenticated;
+
+-- Initial admin edit passcode (only inserted if missing — never overwrites customized passcodes)
 INSERT INTO settings (setting_key, setting_value)
-VALUES ('admin_edit_passcode', crypt('5121', gen_salt('bf')))
-ON CONFLICT (setting_key)
-DO UPDATE SET setting_value = crypt('5121', gen_salt('bf')), updated_at = now();
+VALUES ('admin_edit_passcode', crypt('5121', gen_salt('bf', 10)))
+ON CONFLICT (setting_key) DO NOTHING;
 
 
 -- ─────────────────────────────────────────────────────────────────────────────

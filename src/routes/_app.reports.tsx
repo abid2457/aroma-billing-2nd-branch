@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
+import type { DateRange } from "react-day-picker";
 import {
   Download,
   FileSpreadsheet,
@@ -25,6 +26,10 @@ import {
 } from "recharts";
 import { AppHeader } from "@/components/app-header";
 import { Button } from "@/components/ui/button";
+import { Calendar } from "@/components/ui/calendar";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { formatINR, formatDate } from "@/lib/types";
 import { supabase } from "@/lib/supabase";
 
@@ -35,6 +40,7 @@ export const Route = createFileRoute("/_app/reports")({
 
 type Period = "daily" | "weekly" | "monthly" | "yearly";
 type Tab = "overview" | "products" | "customers" | "payments";
+type CustomRange = { from: string; to: string };
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 const IST_MS = 5.5 * 60 * 60 * 1000; // UTC+5:30 offset in ms
@@ -68,25 +74,37 @@ function istDayStartISO(year: number, month: number, day: number): string {
   return new Date(Date.UTC(year, month - 1, day) - IST_MS).toISOString();
 }
 
+/** Format YYYY-MM-DD in IST from epoch ms */
+function toISTDateString(ms: number): string {
+  const ist = toISTComponents(ms);
+  return `${ist.year}-${String(ist.month).padStart(2, "0")}-${String(ist.day).padStart(2, "0")}`;
+}
+
+/** Normalize a CustomRange so from <= to */
+function normalizeCustomRange(range: CustomRange): CustomRange {
+  return range.from <= range.to ? range : { from: range.to, to: range.from };
+}
+
 /**
- * Compute [startISO, endISO] for the selected period.
+ * Compute [startISO, endISO] for the selected period or custom date range.
  * endISO is exclusive (strict less-than).
  */
 function computeDateRange(
   period: Period,
-  exactDate: string | null,
+  customRange: CustomRange | null,
   selMonth: number,
   selYear: number
 ): { startISO: string; endISO: string | null } {
-  if (exactDate) {
-    const [y, m, d] = exactDate.split("-").map(Number);
+  if (customRange) {
+    const { from, to } = normalizeCustomRange(customRange);
+    const [fy, fm, fd] = from.split("-").map(Number);
+    const [ty, tm, td] = to.split("-").map(Number);
     return {
-      startISO: istDayStartISO(y, m, d),
-      endISO:   istDayStartISO(y, m, d + 1),
+      startISO: istDayStartISO(fy, fm, fd),
+      endISO:   istDayStartISO(ty, tm, td + 1),
     };
   }
 
-  const now = new Date();
   const ist = toISTComponents(Date.now());
 
   switch (period) {
@@ -128,14 +146,55 @@ function computeDateRange(
 }
 
 /**
- * Build a zero-filled chart array for the selected period.
+ * Build a zero-filled chart array for the selected period or custom range.
  * Returns the skeleton; caller fills revenue/orders from actual purchases.
  */
 function buildChartSkeleton(
   period: Period,
+  customRange: CustomRange | null,
   selMonth: number,
   selYear: number
-): { label: string; dayKey?: string; monthIdx?: number; revenue: number; orders: number }[] {
+): { label: string; dayKey?: string; monthKey?: string; monthIdx?: number; revenue: number; orders: number }[] {
+  if (customRange) {
+    const { from, to } = normalizeCustomRange(customRange);
+    const [fy, fm, fd] = from.split("-").map(Number);
+    const [ty, tm, td] = to.split("-").map(Number);
+    const startUTC = Date.UTC(fy, fm - 1, fd);
+    const endUTC   = Date.UTC(ty, tm - 1, td);
+    const totalDays = Math.round((endUTC - startUTC) / (24 * 60 * 60 * 1000)) + 1;
+
+    if (totalDays > 90) {
+      // Group by month for multi-month ranges so the chart remains legible
+      const buckets: { label: string; monthKey: string; revenue: number; orders: number }[] = [];
+      let y = fy;
+      let m = fm;
+      while (y < ty || (y === ty && m <= tm)) {
+        buckets.push({
+          label: `${MONTH_NAMES_SHORT[m - 1]} ${String(y).slice(-2)}`,
+          monthKey: `${y}-${String(m).padStart(2, "0")}`,
+          revenue: 0,
+          orders: 0,
+        });
+        m++;
+        if (m > 12) { m = 1; y++; }
+      }
+      return buckets;
+    }
+
+    return Array.from({ length: totalDays }, (_, i) => {
+      const dt = new Date(Date.UTC(fy, fm - 1, fd + i));
+      const y = dt.getUTCFullYear();
+      const m = dt.getUTCMonth() + 1;
+      const d = dt.getUTCDate();
+      return {
+        label: `${String(d).padStart(2, "0")} ${MONTH_NAMES_SHORT[m - 1]}`,
+        dayKey: `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`,
+        revenue: 0,
+        orders: 0,
+      };
+    });
+  }
+
   if (period === "monthly") {
     const daysInMonth = new Date(selYear, selMonth, 0).getDate(); // correct last-day-of-month
     const mShort = MONTH_NAMES_SHORT[selMonth - 1];
@@ -186,15 +245,20 @@ function buildChartSkeleton(
 function fillChart(
   skeleton: ReturnType<typeof buildChartSkeleton>,
   purchases: any[],
-  period: Period
+  period: Period,
+  customRange: CustomRange | null
 ): { label: string; revenue: number; orders: number }[] {
   const filled = skeleton.map(b => ({ ...b }));
 
   for (const p of purchases) {
     const ist = toISTComponents(new Date(p.purchase_date).getTime());
-    const dayKey = `${ist.year}-${String(ist.month).padStart(2, "0")}-${String(ist.day).padStart(2, "0")}`;
+    const dayKey   = `${ist.year}-${String(ist.month).padStart(2, "0")}-${String(ist.day).padStart(2, "0")}`;
+    const monthKey = `${ist.year}-${String(ist.month).padStart(2, "0")}`;
 
-    if (period === "yearly") {
+    if (customRange) {
+      const bucket = filled.find(b => (b.monthKey ? b.monthKey === monthKey : b.dayKey === dayKey));
+      if (bucket) { bucket.revenue += p.total_amount; bucket.orders += 1; }
+    } else if (period === "yearly") {
       const bucket = filled.find(b => b.monthIdx === ist.month - 1);
       if (bucket) { bucket.revenue += p.total_amount; bucket.orders += 1; }
     } else {
@@ -213,19 +277,39 @@ function formatExactDate(d: string) {
   });
 }
 
+/** Format YYYY-MM-DD → "10 Aug" */
+function formatShortDay(d: string) {
+  return new Date(d + "T12:00:00+05:30").toLocaleDateString("en-IN", {
+    day: "2-digit", month: "short",
+  });
+}
+
+/** Format Date from Calendar cell → "YYYY-MM-DD" */
+function toLocalYMD(date: Date): string {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+/** Parse "YYYY-MM-DD" at local noon so Calendar renders the exact day */
+function fromYMD(ymd: string): Date {
+  const [y, m, d] = ymd.split("-").map(Number);
+  return new Date(y, m - 1, d, 12, 0, 0);
+}
+
 // ─── Component ────────────────────────────────────────────────────────────────
 
 function ReportsPage() {
-  const nowIST  = toISTComponents(Date.now());
+  const nowIST   = toISTComponents(Date.now());
+  const todayYMD = toISTDateString(Date.now());
 
   const [period,       setPeriod]       = useState<Period>("monthly");
   const [tab,          setTab]          = useState<Tab>("overview");
   const [loading,      setLoading]      = useState(true);
-  const [exactDate,    setExactDate]    = useState<string | null>(null);
+  const [customRange,  setCustomRange]  = useState<CustomRange | null>(null);
   const [selMonth,     setSelMonth]     = useState(nowIST.month);  // 1-12
   const [selYear,      setSelYear]      = useState(nowIST.year);
-  const [showDatePicker, setShowDatePicker] = useState(false);
-  const dateInputRef = useRef<HTMLInputElement>(null);
+  const [rangeOpen,    setRangeOpen]    = useState(false);
+  const [draftFrom,    setDraftFrom]    = useState(todayYMD);
+  const [draftTo,      setDraftTo]      = useState(todayYMD);
 
   const [stats, setStats] = useState({
     revenue: 0, orders: 0, avgOrder: 0,
@@ -261,8 +345,20 @@ function ReportsPage() {
 
   // ── Period label ─────────────────────────────────────────────────────────
 
+  const formatCustomRangeLabel = (range: CustomRange): string => {
+    const { from, to } = normalizeCustomRange(range);
+    if (from === to) return formatExactDate(from);
+    const sameYear = from.slice(0, 4) === to.slice(0, 4);
+    return sameYear
+      ? `${formatShortDay(from)} – ${formatExactDate(to)}`
+      : `${formatExactDate(from)} – ${formatExactDate(to)}`;
+  };
+
   const getPeriodLabel = (): string => {
-    if (exactDate) return formatExactDate(exactDate);
+    if (customRange) {
+      const { from, to } = normalizeCustomRange(customRange);
+      return from === to ? formatExactDate(from) : "Custom Range";
+    }
     if (period === "monthly") return `${MONTH_NAMES_FULL[selMonth - 1]} ${selYear}`;
     if (period === "yearly")  return `Year ${selYear}`;
     if (period === "daily")   return "Today";
@@ -271,7 +367,7 @@ function ReportsPage() {
   };
 
   const getDateRangeLabel = (): string => {
-    if (exactDate) return formatExactDate(exactDate);
+    if (customRange) return formatCustomRangeLabel(customRange);
     if (period === "monthly") {
       const daysInMonth = new Date(selYear, selMonth, 0).getDate();
       return `${MONTH_NAMES_FULL[selMonth - 1]} 1 – ${MONTH_NAMES_FULL[selMonth - 1]} ${daysInMonth}, ${selYear}`;
@@ -283,7 +379,10 @@ function ReportsPage() {
   };
 
   const getExportFilename = (): string => {
-    if (exactDate)            return exactDate;
+    if (customRange) {
+      const { from, to } = normalizeCustomRange(customRange);
+      return from === to ? from : `${from}_to_${to}`;
+    }
     if (period === "monthly") return `${MONTH_NAMES_SHORT[selMonth - 1]}_${selYear}`;
     if (period === "yearly")  return `Year_${selYear}`;
     return period;
@@ -295,7 +394,7 @@ function ReportsPage() {
     (async () => {
       setLoading(true);
 
-      const { startISO, endISO } = computeDateRange(period, exactDate, selMonth, selYear);
+      const { startISO, endISO } = computeDateRange(period, customRange, selMonth, selYear);
 
       // Always compute today's and current-month's revenue for the reference cards
       const ist     = toISTComponents(Date.now());
@@ -389,8 +488,8 @@ function ReportsPage() {
       });
 
       // ── Chart (zero-filled for every period) ───────────────────────────
-      const skeleton = buildChartSkeleton(period, selMonth, selYear);
-      setChartData(fillChart(skeleton, list, period));
+      const skeleton = buildChartSkeleton(period, customRange, selMonth, selYear);
+      setChartData(fillChart(skeleton, list, period, customRange));
 
       // ── Payment summary ──────────────────────────────────────────────────
       const pSummary: Record<string, number> = {};
@@ -488,7 +587,7 @@ function ReportsPage() {
 
       setLoading(false);
     })();
-  }, [period, exactDate, selMonth, selYear]);
+  }, [period, customRange, selMonth, selYear]);
 
   // ── Exports ───────────────────────────────────────────────────────────────
 
@@ -619,17 +718,43 @@ function ReportsPage() {
   const isMonthlyOrYearly = period === "monthly" || period === "yearly";
 
   // 4th stat card label & value: show selected period's context
-  const fourthCardLabel = period === "monthly"
+  const fourthCardLabel = customRange
+    ? "Selected Range"
+    : period === "monthly"
     ? `${MONTH_NAMES_SHORT[selMonth - 1]} ${selYear} Revenue`
     : period === "yearly"
     ? `${selYear} Revenue`
     : "Current Month";
-  const fourthCardValue = (period === "monthly" || period === "yearly")
+  const fourthCardValue = (customRange || period === "monthly" || period === "yearly")
     ? formatINR(stats.revenue)
     : formatINR(stats.currentMonthRevenue);
-  const fourthCardSub = (period === "monthly" || period === "yearly")
+  const fourthCardSub = (customRange || period === "monthly" || period === "yearly")
     ? `${stats.orders} order${stats.orders !== 1 ? "s" : ""}`
     : "Current month";
+
+  const openRangePopover = (open: boolean) => {
+    if (open) {
+      if (customRange) {
+        setDraftFrom(customRange.from);
+        setDraftTo(customRange.to);
+      } else {
+        const monthStartYMD = `${selYear}-${String(selMonth).padStart(2, "0")}-01`;
+        setDraftFrom(period === "monthly" ? monthStartYMD : todayYMD);
+        setDraftTo(todayYMD);
+      }
+    }
+    setRangeOpen(open);
+  };
+
+  const applyDraftRange = (fromStr = draftFrom, toStr = draftTo || draftFrom) => {
+    if (!fromStr) return;
+    setCustomRange(normalizeCustomRange({ from: fromStr, to: toStr || fromStr }));
+    setRangeOpen(false);
+  };
+
+  const calendarSelected: DateRange | undefined = draftFrom
+    ? { from: fromYMD(draftFrom), to: draftTo ? fromYMD(draftTo) : undefined }
+    : undefined;
 
   return (
     <>
@@ -649,55 +774,138 @@ function ReportsPage() {
               {(["daily", "weekly", "monthly", "yearly"] as Period[]).map(p => (
                 <Button
                   key={p}
-                  variant={period === p && !exactDate ? "default" : "outline"}
+                  variant={period === p && !customRange ? "default" : "outline"}
                   size="sm"
                   className="rounded-xl capitalize"
-                  style={period === p && !exactDate ? { background: "var(--gradient-primary)" } : {}}
-                  onClick={() => { setPeriod(p); setExactDate(null); }}
+                  style={period === p && !customRange ? { background: "var(--gradient-primary)" } : {}}
+                  onClick={() => { setPeriod(p); setCustomRange(null); }}
                 >
                   {p}
                 </Button>
               ))}
 
-              {/* Select Date — uses a hidden date input + showPicker() */}
-              <div className="relative">
-                <Button
-                  variant={exactDate ? "default" : "outline"}
-                  size="sm"
-                  className="rounded-xl gap-1.5"
-                  style={exactDate ? { background: "var(--gradient-primary)" } : {}}
-                  onClick={() => {
-                    // Programmatically open the native date picker
-                    try {
-                      dateInputRef.current?.showPicker();
-                    } catch {
-                      // Fallback for browsers that don't support showPicker()
-                      dateInputRef.current?.click();
-                    }
-                  }}
-                >
-                  <CalendarDays className="h-3.5 w-3.5" />
-                  {exactDate ? formatExactDate(exactDate) : "Select Date"}
-                </Button>
-                {/* Hidden date input — positioned off-screen, triggered by button */}
-                <input
-                  ref={dateInputRef}
-                  type="date"
-                  max={new Date().toISOString().slice(0, 10)}
-                  value={exactDate ?? ""}
-                  onChange={e => { if (e.target.value) { setExactDate(e.target.value); } }}
-                  className="sr-only"
-                  tabIndex={-1}
-                  aria-hidden="true"
-                />
-              </div>
-              {exactDate && (
+              {/* Custom Range — Popover with Calendar range picker + From/To inputs */}
+              <Popover open={rangeOpen} onOpenChange={openRangePopover}>
+                <PopoverTrigger asChild>
+                  <Button
+                    variant={customRange ? "default" : "outline"}
+                    size="sm"
+                    className="rounded-xl gap-1.5"
+                    style={customRange ? { background: "var(--gradient-primary)" } : {}}
+                  >
+                    <CalendarDays className="h-3.5 w-3.5" />
+                    {customRange ? formatCustomRangeLabel(customRange) : "Custom Range"}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="end" className="w-auto rounded-2xl p-4 shadow-xl">
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="font-display text-sm font-semibold">Custom Date Range</p>
+                      <div className="flex flex-wrap gap-1">
+                        <button
+                          type="button"
+                          onClick={() => applyDraftRange(todayYMD, todayYMD)}
+                          className="rounded-lg border px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                        >
+                          Today
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyDraftRange(toISTDateString(Date.now() - 6 * 86400000), todayYMD)}
+                          className="rounded-lg border px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                        >
+                          7D
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyDraftRange(`${nowIST.year}-${String(nowIST.month).padStart(2, "0")}-01`, todayYMD)}
+                          className="rounded-lg border px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                        >
+                          MTD
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <Label className="text-[11px] text-muted-foreground">From</Label>
+                        <Input
+                          type="date"
+                          max={todayYMD}
+                          value={draftFrom}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setDraftFrom(val);
+                            if (val && draftTo && val > draftTo) setDraftTo(val);
+                          }}
+                          className="h-8 rounded-lg text-xs"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-[11px] text-muted-foreground">To</Label>
+                        <Input
+                          type="date"
+                          min={draftFrom || undefined}
+                          max={todayYMD}
+                          value={draftTo}
+                          onChange={(e) => setDraftTo(e.target.value)}
+                          className="h-8 rounded-lg text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <Calendar
+                      mode="range"
+                      selected={calendarSelected}
+                      onSelect={(range) => {
+                        if (!range?.from) {
+                          setDraftFrom("");
+                          setDraftTo("");
+                          return;
+                        }
+                        const f = toLocalYMD(range.from);
+                        const t = range.to ? toLocalYMD(range.to) : f;
+                        setDraftFrom(f);
+                        setDraftTo(t);
+                      }}
+                      defaultMonth={draftFrom ? fromYMD(draftFrom) : undefined}
+                      disabled={{ after: fromYMD(todayYMD) }}
+                      numberOfMonths={1}
+                      className="rounded-xl border p-2"
+                    />
+
+                    <div className="flex items-center justify-between pt-1">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-8 rounded-lg text-xs"
+                        onClick={() => { setCustomRange(null); setRangeOpen(false); }}
+                      >
+                        Reset
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={!draftFrom}
+                        className="h-8 rounded-lg px-4 text-xs"
+                        style={{ background: "var(--gradient-primary)" }}
+                        onClick={() => applyDraftRange()}
+                      >
+                        Apply Range
+                      </Button>
+                    </div>
+                  </div>
+                </PopoverContent>
+              </Popover>
+
+              {customRange && (
                 <Button
                   variant="ghost"
                   size="sm"
                   className="rounded-xl px-2 text-muted-foreground hover:text-foreground"
-                  onClick={() => setExactDate(null)}
-                  title="Clear date filter"
+                  onClick={() => setCustomRange(null)}
+                  title="Clear custom range"
                 >
                   ✕
                 </Button>
@@ -705,7 +913,7 @@ function ReportsPage() {
             </div>
 
             {/* Month / Year navigator — shown when period is monthly or yearly */}
-            {isMonthlyOrYearly && !exactDate && (
+            {isMonthlyOrYearly && !customRange && (
               <div className="flex items-center gap-2 justify-end">
                 <button
                   type="button"
@@ -856,8 +1064,8 @@ function ReportsPage() {
                             tick={{ fill: "var(--muted-foreground)", fontSize: 11 }}
                             axisLine={false}
                             tickLine={false}
-                            interval={period === "monthly" ? 4 : period === "yearly" ? 0 : "preserveStartEnd"}
-                            tickFormatter={label => period === "monthly" ? label.split(" ")[0] : label}
+                            interval={!customRange && period === "monthly" ? 4 : (!customRange && period === "yearly") || chartData.length <= 14 ? 0 : "preserveStartEnd"}
+                            tickFormatter={label => !customRange && period === "monthly" ? label.split(" ")[0] : label}
                           />
                           <YAxis
                             tick={{ fill: "var(--muted-foreground)", fontSize: 11 }}
@@ -872,7 +1080,7 @@ function ReportsPage() {
                               name === "revenue" ? "Revenue" : "Orders",
                             ]}
                             labelFormatter={label => {
-                              if (period === "monthly") {
+                              if (!customRange && period === "monthly") {
                                 // label is "01 Oct" — show full "01 October 2026"
                                 const day = label.split(" ")[0];
                                 return `${day} ${MONTH_NAMES_FULL[selMonth - 1]} ${selYear}`;
@@ -901,14 +1109,14 @@ function ReportsPage() {
                           tick={{ fill: "var(--muted-foreground)", fontSize: 11 }}
                           axisLine={false}
                           tickLine={false}
-                          interval={period === "monthly" ? 4 : period === "yearly" ? 0 : "preserveStartEnd"}
-                          tickFormatter={label => period === "monthly" ? label.split(" ")[0] : label}
+                          interval={!customRange && period === "monthly" ? 4 : (!customRange && period === "yearly") || chartData.length <= 14 ? 0 : "preserveStartEnd"}
+                          tickFormatter={label => !customRange && period === "monthly" ? label.split(" ")[0] : label}
                         />
                         <YAxis tick={{ fill: "var(--muted-foreground)", fontSize: 11 }} axisLine={false} tickLine={false} />
                         <Tooltip
                           contentStyle={{ background: "var(--card)", border: "1px solid var(--border)", borderRadius: 12 }}
                           labelFormatter={label => {
-                            if (period === "monthly") {
+                            if (!customRange && period === "monthly") {
                               const day = label.split(" ")[0];
                               return `${day} ${MONTH_NAMES_FULL[selMonth - 1]} ${selYear}`;
                             }

@@ -2,6 +2,7 @@ import { supabase } from "./supabase";
 import type { Product } from "./types";
 
 export const PERFUME_CATEGORY = "PERFUMES";
+export const ATTAR_CATEGORY = "Attars";
 
 export const STANDARD_PERFUME_PRICING: ReadonlyArray<{
   ml: string;
@@ -13,27 +14,66 @@ export const STANDARD_PERFUME_PRICING: ReadonlyArray<{
   { ml: "100 ml", numericMl: 100, selling_price: 1500 },
 ];
 
+/** Known spelling/short-name aliases matching existing Attars rows in Branch 2 catalog */
+export const ATTAR_NAME_ALIASES: Record<string, string> = {
+  "musk milan": "musk melan",
+  "egpt musk": "egypt musk",
+  "oud mukallath": "oud mukalath",
+  caramal: "caramel",
+  "royal miraje": "royal mirage",
+  "cherry blosom": "cherry blosom attar",
+  shanaya: "aq shanaya",
+  coffee: "coffe",
+  "madina oud": "madeena oud",
+  "areabion oud": "arabian oud",
+  binsheak: "bin sheik",
+  "shai oud": "shahi oud",
+  rijali: "musk rijali",
+  khaleej: "musk khaleej",
+  kuwite: "kuwity",
+  majuma: "majmua",
+  bruit: "brute",
+  jawwadu: "jawwadhu",
+  ornge: "orange",
+  "mix fruit": "mixed fruit",
+};
+
 export interface ParsedPerfumeVariant {
   ml: string;
   selling_price: number;
 }
+
+export type ImportMatchStatus = "new" | "add_variants" | "complete";
 
 export interface ParsedPerfumeProduct {
   product_name: string;
   category: string;
   selling_price: number;
   variants: ParsedPerfumeVariant[];
-  alreadyExists: boolean;
+  missingVariants: ParsedPerfumeVariant[];
+  matchedExistingId?: string;
+  matchedExistingName?: string;
+  status: ImportMatchStatus;
+}
+
+export interface ParsedSpreadsheetResult {
+  items: ParsedPerfumeProduct[];
+  suggestedCategory: string;
 }
 
 export interface PerfumeImportResult {
   insertedProducts: number;
+  updatedProducts: number;
   insertedVariants: number;
   skippedDuplicates: number;
 }
 
 export function normalizeProductKey(name: string): string {
   return name.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+export function normalizeVariantKey(ml: string): string {
+  return ml.trim().replace(/\s+/g, "").toLowerCase();
 }
 
 function cleanDisplayName(name: string): string {
@@ -125,11 +165,7 @@ async function extractZipEntries(
     );
     cdOffset += 46 + nameLen + extraLen + commentLen;
 
-    // Only inflate XML files we need for spreadsheets
-    if (
-      !fileName.endsWith(".xml") &&
-      !fileName.startsWith("xl/")
-    ) {
+    if (!fileName.endsWith(".xml") && !fileName.startsWith("xl/")) {
       continue;
     }
 
@@ -167,7 +203,20 @@ function parseSharedStrings(xmlText: string): string[] {
   });
 }
 
-function parseWorksheetRows(xmlText: string, sharedStrings: string[]): string[][] {
+function parseFirstSheetName(workbookXml: string): string {
+  try {
+    const doc = new DOMParser().parseFromString(workbookXml, "application/xml");
+    const sheetEl = doc.getElementsByTagNameNS("*", "sheet")[0];
+    return sheetEl?.getAttribute("name") ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function parseWorksheetRows(
+  xmlText: string,
+  sharedStrings: string[],
+): string[][] {
   const doc = new DOMParser().parseFromString(xmlText, "application/xml");
   const rowEls = Array.from(doc.getElementsByTagNameNS("*", "row"));
   const rows: string[][] = [];
@@ -214,9 +263,11 @@ function parseCsvRows(text: string): string[][] {
     .filter((row) => row.some((c) => c !== ""));
 }
 
-async function readSpreadsheetRows(file: File): Promise<string[][]> {
+async function readSpreadsheetRows(
+  file: File,
+): Promise<{ rows: string[][]; sheetName: string }> {
   if (file.name.toLowerCase().endsWith(".csv")) {
-    return parseCsvRows(await file.text());
+    return { rows: parseCsvRows(await file.text()), sheetName: "" };
   }
 
   const buffer = await file.arrayBuffer();
@@ -228,6 +279,11 @@ async function readSpreadsheetRows(file: File): Promise<string[][]> {
 
   const entries = await extractZipEntries(buffer);
   const decoder = new TextDecoder("utf-8");
+
+  const workbookBytes = entries.get("xl/workbook.xml");
+  const sheetName = workbookBytes
+    ? parseFirstSheetName(decoder.decode(workbookBytes))
+    : "";
 
   const sharedBytes = entries.get("xl/sharedStrings.xml");
   const sharedStrings = sharedBytes
@@ -247,21 +303,96 @@ async function readSpreadsheetRows(file: File): Promise<string[][]> {
     throw new Error("No worksheet found inside the Excel file.");
   }
 
-  return parseWorksheetRows(decoder.decode(sheetBytes), sharedStrings);
+  return {
+    rows: parseWorksheetRows(decoder.decode(sheetBytes), sharedStrings),
+    sheetName,
+  };
+}
+
+function findMatchingExistingProduct(
+  excelName: string,
+  existingProducts: Product[],
+  targetCategory: string,
+): Product | undefined {
+  const key = normalizeProductKey(excelName);
+  const targetCatNorm = normalizeProductKey(targetCategory);
+  const isAttarTarget = targetCatNorm === "attars";
+  const aliasKey = isAttarTarget ? ATTAR_NAME_ALIASES[key] : undefined;
+
+  // 1. Prefer exact or alias match inside the target category
+  const inTargetCat = existingProducts.find((p) => {
+    const pCat = normalizeProductKey(p.category ?? "");
+    if (pCat !== targetCatNorm) return false;
+    const pKey = normalizeProductKey(p.product_name);
+    return pKey === key || (aliasKey !== undefined && pKey === aliasKey);
+  });
+  if (inTargetCat) return inTargetCat;
+
+  // 2. For non-Attars categories, guard against exact cross-category product name duplicates
+  if (!isAttarTarget) {
+    return existingProducts.find(
+      (p) => normalizeProductKey(p.product_name) === key,
+    );
+  }
+
+  return undefined;
+}
+
+export function evaluatePerfumeImportMatches(
+  items: ParsedPerfumeProduct[],
+  existingProducts: Product[],
+  targetCategory: string,
+): ParsedPerfumeProduct[] {
+  return items.map((item) => {
+    const matched = findMatchingExistingProduct(
+      item.product_name,
+      existingProducts,
+      targetCategory,
+    );
+
+    if (!matched) {
+      return {
+        ...item,
+        category: targetCategory,
+        matchedExistingId: undefined,
+        matchedExistingName: undefined,
+        missingVariants: item.variants,
+        status: "new",
+      };
+    }
+
+    const existingMls = new Set(
+      (matched.product_variants ?? []).map((v) => normalizeVariantKey(v.ml)),
+    );
+    const missingVariants = item.variants.filter(
+      (v) => !existingMls.has(normalizeVariantKey(v.ml)),
+    );
+
+    return {
+      ...item,
+      category: targetCategory,
+      matchedExistingId: matched.id,
+      matchedExistingName: matched.product_name,
+      missingVariants,
+      status: missingVariants.length > 0 ? "add_variants" : "complete",
+    };
+  });
 }
 
 export async function parsePerfumeSpreadsheet(
   file: File,
   existingProducts: Product[],
-): Promise<ParsedPerfumeProduct[]> {
-  const rows = await readSpreadsheetRows(file);
+): Promise<ParsedSpreadsheetResult> {
+  const { rows, sheetName } = await readSpreadsheetRows(file);
   if (rows.length === 0) {
     throw new Error("The selected file has no rows.");
   }
 
-  const existingKeys = new Set(
-    existingProducts.map((p) => normalizeProductKey(p.product_name)),
-  );
+  const hintText = `${sheetName} ${file.name}`.toLowerCase();
+  const suggestedCategory =
+    hintText.includes("attar") || hintText.includes("other")
+      ? ATTAR_CATEGORY
+      : PERFUME_CATEGORY;
 
   // Detect header row indices
   let startIndex = 0;
@@ -317,9 +448,8 @@ export async function parsePerfumeSpreadsheet(
     throw new Error("No perfume names found in the spreadsheet.");
   }
 
-  const results: ParsedPerfumeProduct[] = [];
-  for (const [key, entry] of grouped.entries()) {
-    // Ensure all three standard perfume options (30 ml, 50 ml, 100 ml) exist
+  const baseItems: ParsedPerfumeProduct[] = [];
+  for (const entry of grouped.values()) {
     for (const std of STANDARD_PERFUME_PRICING) {
       if (!entry.variantMap.has(std.ml)) {
         entry.variantMap.set(std.ml, {
@@ -332,65 +462,87 @@ export async function parsePerfumeSpreadsheet(
     const variants = sortVariantsBySize(Array.from(entry.variantMap.values()));
     const basePrice = Math.min(...variants.map((v) => v.selling_price));
 
-    results.push({
+    baseItems.push({
       product_name: entry.product_name,
-      category: PERFUME_CATEGORY,
+      category: suggestedCategory,
       selling_price: basePrice,
       variants,
-      alreadyExists: existingKeys.has(key),
+      missingVariants: variants,
+      status: "new",
     });
   }
 
-  return results;
+  return {
+    items: evaluatePerfumeImportMatches(
+      baseItems,
+      existingProducts,
+      suggestedCategory,
+    ),
+    suggestedCategory,
+  };
 }
 
 export async function importPerfumesToDatabase(
   items: ParsedPerfumeProduct[],
+  targetCategory: string = PERFUME_CATEGORY,
 ): Promise<PerfumeImportResult> {
-  // 1. Ensure PERFUMES category exists
+  const category = targetCategory.trim() || PERFUME_CATEGORY;
+
+  // 1. Ensure target category exists
   await supabase
     .from("categories")
-    .upsert({ category_name: PERFUME_CATEGORY }, { onConflict: "category_name" });
+    .upsert({ category_name: category }, { onConflict: "category_name" });
 
-  // 2. Re-check live database products right before writing to guarantee no duplicates
+  // 2. Re-check live DB products & variants right before writing to prevent duplicates
   const { data: liveProducts, error: fetchErr } = await supabase
     .from("products")
-    .select("id, product_name");
+    .select("id, product_name, category, product_variants(id, ml)");
   if (fetchErr) throw fetchErr;
 
-  const liveKeys = new Set(
-    (liveProducts ?? []).map((p: { product_name: string }) =>
-      normalizeProductKey(p.product_name),
-    ),
+  const evaluated = evaluatePerfumeImportMatches(
+    items,
+    (liveProducts ?? []) as Product[],
+    category,
   );
 
-  const toInsert: ParsedPerfumeProduct[] = [];
-  const batchSeen = new Set<string>();
+  const toCreate: ParsedPerfumeProduct[] = [];
+  const toUpdate: ParsedPerfumeProduct[] = [];
+  const seenCreateKeys = new Set<string>();
+  const seenUpdateIds = new Set<string>();
   let skippedDuplicates = 0;
 
-  for (const item of items) {
-    const key = normalizeProductKey(item.product_name);
-    if (liveKeys.has(key) || batchSeen.has(key)) {
+  for (const item of evaluated) {
+    if (item.status === "new") {
+      const key = normalizeProductKey(item.product_name);
+      if (seenCreateKeys.has(key)) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      seenCreateKeys.add(key);
+      toCreate.push(item);
+    } else if (item.status === "add_variants" && item.matchedExistingId) {
+      if (seenUpdateIds.has(item.matchedExistingId)) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      seenUpdateIds.add(item.matchedExistingId);
+      toUpdate.push(item);
+    } else {
       skippedDuplicates += 1;
-      continue;
     }
-    batchSeen.add(key);
-    toInsert.push(item);
-  }
-
-  if (toInsert.length === 0) {
-    return { insertedProducts: 0, insertedVariants: 0, skippedDuplicates };
   }
 
   let insertedProducts = 0;
+  let updatedProducts = 0;
   let insertedVariants = 0;
   const CHUNK_SIZE = 50;
 
-  for (let i = 0; i < toInsert.length; i += CHUNK_SIZE) {
-    const chunk = toInsert.slice(i, i + CHUNK_SIZE);
+  // 3. Insert brand-new products and their 30/50/100 ml variants
+  for (let i = 0; i < toCreate.length; i += CHUNK_SIZE) {
+    const chunk = toCreate.slice(i, i + CHUNK_SIZE);
     const productRows = chunk.map((p) => ({
       product_name: p.product_name,
-      category: p.category,
+      category,
       selling_price: p.selling_price,
       description: null,
     }));
@@ -441,5 +593,40 @@ export async function importPerfumesToDatabase(
     }
   }
 
-  return { insertedProducts, insertedVariants, skippedDuplicates };
+  // 4. Attach missing 30/50/100 ml variants to existing products (zero duplicate products)
+  const existingVariantRows: Array<{
+    product_id: string;
+    ml: string;
+    selling_price: number;
+    is_active: boolean;
+  }> = [];
+
+  for (const item of toUpdate) {
+    if (!item.matchedExistingId || item.missingVariants.length === 0) continue;
+    updatedProducts += 1;
+    for (const v of item.missingVariants) {
+      existingVariantRows.push({
+        product_id: item.matchedExistingId,
+        ml: v.ml,
+        selling_price: v.selling_price,
+        is_active: true,
+      });
+    }
+  }
+
+  for (let i = 0; i < existingVariantRows.length; i += 100) {
+    const chunk = existingVariantRows.slice(i, i + 100);
+    const { error: varErr } = await supabase
+      .from("product_variants")
+      .insert(chunk);
+    if (varErr) throw varErr;
+    insertedVariants += chunk.length;
+  }
+
+  return {
+    insertedProducts,
+    updatedProducts,
+    insertedVariants,
+    skippedDuplicates,
+  };
 }

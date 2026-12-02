@@ -10,7 +10,10 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { fetchProducts, createProduct, updateProduct, deleteProduct, fetchCategories, upsertVariants } from "@/lib/data";
 import {
+  PERFUME_CATEGORY,
+  ATTAR_CATEGORY,
   parsePerfumeSpreadsheet,
+  evaluatePerfumeImportMatches,
   importPerfumesToDatabase,
   type ParsedPerfumeProduct,
 } from "@/lib/perfume-import";
@@ -58,6 +61,8 @@ function ProductsPage() {
   // Excel import state
   const [importOpen, setImportOpen]         = useState(false);
   const [importFileName, setImportFileName] = useState("");
+  const [importCategory, setImportCategory] = useState<string>(PERFUME_CATEGORY);
+  const [importCatalog, setImportCatalog]   = useState<Product[]>([]);
   const [importItems, setImportItems]       = useState<ParsedPerfumeProduct[]>([]);
   const [parsingImport, setParsingImport]   = useState(false);
   const [importing, setImporting]           = useState(false);
@@ -227,9 +232,12 @@ function ProductsPage() {
 
     setParsingImport(true);
     try {
-      const parsed = await parsePerfumeSpreadsheet(file, products);
+      const fullCatalog = q ? await fetchProducts() : products;
+      const { items, suggestedCategory } = await parsePerfumeSpreadsheet(file, fullCatalog);
+      setImportCatalog(fullCatalog);
       setImportFileName(file.name);
-      setImportItems(parsed);
+      setImportCategory(suggestedCategory);
+      setImportItems(items);
       setImportOpen(true);
     } catch (err: unknown) {
       toast.error(err instanceof Error ? err.message : "Failed to read Excel file.");
@@ -238,16 +246,26 @@ function ProductsPage() {
     }
   };
 
+  const handleImportCategoryChange = (nextCategory: string) => {
+    setImportCategory(nextCategory);
+    setImportItems((prev) =>
+      evaluatePerfumeImportMatches(prev, importCatalog, nextCategory),
+    );
+  };
+
   const handleConfirmImport = async () => {
     setImporting(true);
     try {
-      const res = await importPerfumesToDatabase(importItems);
-      if (res.insertedProducts === 0) {
-        toast.info(`All ${res.skippedDuplicates} perfumes already exist in your catalog.`);
+      const res = await importPerfumesToDatabase(importItems, importCategory);
+      if (res.insertedProducts === 0 && res.updatedProducts === 0) {
+        toast.info(`All ${res.skippedDuplicates} items already have those sizes in ${importCategory}.`);
       } else {
+        const parts: string[] = [];
+        if (res.insertedProducts > 0) parts.push(`${res.insertedProducts} new products`);
+        if (res.updatedProducts > 0) parts.push(`${res.updatedProducts} existing updated`);
         toast.success(
-          `Imported ${res.insertedProducts} perfumes (${res.insertedVariants} variants)` +
-            (res.skippedDuplicates > 0 ? ` · ${res.skippedDuplicates} duplicates skipped` : ""),
+          `Saved ${parts.join(", ")} (${res.insertedVariants} variants in ${importCategory})` +
+            (res.skippedDuplicates > 0 ? ` · ${res.skippedDuplicates} already complete` : ""),
         );
       }
       setImportOpen(false);
@@ -261,8 +279,13 @@ function ProductsPage() {
     }
   };
 
-  const newImportCount = importItems.filter((item) => !item.alreadyExists).length;
-  const dupImportCount = importItems.length - newImportCount;
+  const newImportCount = importItems.filter((item) => item.status === "new").length;
+  const updateImportCount = importItems.filter((item) => item.status === "add_variants").length;
+  const completeImportCount = importItems.filter((item) => item.status === "complete").length;
+  const actionableImportCount = newImportCount + updateImportCount;
+  const importCategoryOptions = Array.from(
+    new Set([PERFUME_CATEGORY, ATTAR_CATEGORY, ...categories]),
+  );
 
   return (
     <>
@@ -518,25 +541,51 @@ function ProductsPage() {
       <Dialog open={importOpen} onOpenChange={setImportOpen}>
         <DialogContent className="flex max-h-[90vh] flex-col rounded-2xl sm:max-w-2xl">
           <DialogHeader>
-            <DialogTitle>Import Perfumes from Excel</DialogTitle>
+            <DialogTitle>Import Products from Excel</DialogTitle>
             <p className="text-xs text-muted-foreground">
-              {importFileName} · Grouped by perfume name with 30 ml, 50 ml, and 100 ml variants in{" "}
-              <span className="font-medium text-foreground">PERFUMES</span>
+              {importFileName} · Existing products receive missing sizes instead of creating duplicates
             </p>
           </DialogHeader>
 
-          <div className="flex flex-wrap items-center gap-2 py-1 text-xs">
-            <span className="rounded-full bg-accent px-3 py-1 font-medium text-accent-foreground">
-              Unique Perfumes: {importItems.length}
-            </span>
-            <span className="rounded-full bg-green-100 px-3 py-1 font-medium text-green-800 dark:bg-green-950/60 dark:text-green-300">
-              New to Add: {newImportCount}
-            </span>
-            {dupImportCount > 0 && (
-              <span className="rounded-full bg-amber-100 px-3 py-1 font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
-                Existing Skipped: {dupImportCount}
+          <div className="flex flex-wrap items-center justify-between gap-2 py-1 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded-full bg-accent px-3 py-1 font-medium text-accent-foreground">
+                Unique Items: {importItems.length}
               </span>
-            )}
+              {newImportCount > 0 && (
+                <span className="rounded-full bg-green-100 px-3 py-1 font-medium text-green-800 dark:bg-green-950/60 dark:text-green-300">
+                  New Products: {newImportCount}
+                </span>
+              )}
+              {updateImportCount > 0 && (
+                <span className="rounded-full bg-blue-100 px-3 py-1 font-medium text-blue-800 dark:bg-blue-950/60 dark:text-blue-300">
+                  Add Sizes to Existing: {updateImportCount}
+                </span>
+              )}
+              {completeImportCount > 0 && (
+                <span className="rounded-full bg-amber-100 px-3 py-1 font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                  Already Complete: {completeImportCount}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <Label htmlFor="import-cat-select" className="text-xs text-muted-foreground">
+                Category:
+              </Label>
+              <select
+                id="import-cat-select"
+                value={importCategory}
+                onChange={(e) => handleImportCategoryChange(e.target.value)}
+                className="h-8 rounded-lg border bg-card px-2.5 text-xs font-medium"
+              >
+                {importCategoryOptions.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto rounded-xl border">
@@ -544,7 +593,7 @@ function ProductsPage() {
               <thead className="sticky top-0 bg-muted/80 text-[11px] uppercase tracking-wider text-muted-foreground backdrop-blur">
                 <tr>
                   <th className="px-3 py-2 text-left font-medium">#</th>
-                  <th className="px-3 py-2 text-left font-medium">Perfume Name</th>
+                  <th className="px-3 py-2 text-left font-medium">Product Name</th>
                   <th className="px-3 py-2 text-left font-medium">Variants &amp; Pricing</th>
                   <th className="px-3 py-2 text-right font-medium">Status</th>
                 </tr>
@@ -553,13 +602,25 @@ function ProductsPage() {
                 {importItems.map((item, idx) => (
                   <tr
                     key={item.product_name}
-                    className={item.alreadyExists ? "bg-muted/30 opacity-70" : ""}
+                    className={item.status === "complete" ? "bg-muted/30 opacity-70" : ""}
                   >
                     <td className="px-3 py-2 text-muted-foreground tabular-nums">{idx + 1}</td>
-                    <td className="px-3 py-2 font-medium">{item.product_name}</td>
+                    <td className="px-3 py-2 font-medium">
+                      <div>{item.product_name}</div>
+                      {item.matchedExistingName &&
+                        item.matchedExistingName.toLowerCase() !==
+                          item.product_name.toLowerCase() && (
+                          <div className="text-[11px] font-normal text-muted-foreground">
+                            Matches existing: {item.matchedExistingName}
+                          </div>
+                        )}
+                    </td>
                     <td className="px-3 py-2">
                       <div className="flex flex-wrap gap-1">
-                        {item.variants.map((v) => (
+                        {(item.status === "add_variants"
+                          ? item.missingVariants
+                          : item.variants
+                        ).map((v) => (
                           <span
                             key={v.ml}
                             className="rounded border bg-muted/40 px-1.5 py-0.5 text-[11px] tabular-nums"
@@ -570,13 +631,17 @@ function ProductsPage() {
                       </div>
                     </td>
                     <td className="px-3 py-2 text-right">
-                      {item.alreadyExists ? (
+                      {item.status === "complete" ? (
                         <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
-                          Duplicate · Skip
+                          Already Complete
+                        </span>
+                      ) : item.status === "add_variants" ? (
+                        <span className="text-[11px] font-medium text-blue-700 dark:text-blue-400">
+                          Existing · +{item.missingVariants.length} sizes
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 text-[11px] font-medium text-green-700 dark:text-green-400">
-                          <CheckCircle2 className="h-3 w-3" /> Ready
+                          <CheckCircle2 className="h-3 w-3" /> New Product
                         </span>
                       )}
                     </td>
@@ -598,16 +663,16 @@ function ProductsPage() {
             </Button>
             <Button
               type="button"
-              disabled={importing || newImportCount === 0}
+              disabled={importing || actionableImportCount === 0}
               onClick={handleConfirmImport}
               className="rounded-xl text-primary-foreground"
               style={{ background: "var(--gradient-primary)" }}
             >
               {importing
                 ? "Importing..."
-                : newImportCount === 0
-                  ? "No New Perfumes"
-                  : `Import ${newImportCount} Perfumes`}
+                : actionableImportCount === 0
+                  ? "Already Up to Date"
+                  : `Save ${actionableImportCount} Items (${importCategory})`}
             </Button>
           </DialogFooter>
         </DialogContent>

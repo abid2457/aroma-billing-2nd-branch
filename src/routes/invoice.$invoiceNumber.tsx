@@ -8,6 +8,12 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useState, useRef } from "react";
 import { supabase } from "@/lib/supabase";
 import { STORE } from "@/lib/store";
+import {
+  fetchReceiptSettings,
+  getAddressLines,
+  getDefaultReceiptSettings,
+  type ReceiptSettings,
+} from "@/lib/receipt-settings";
 import { Download, Printer, Share2, ShieldCheck, AlertCircle } from "lucide-react";
 import logoUrl from "@/assets/logo.png";
 
@@ -65,6 +71,9 @@ type InvoiceData = {
 function PublicInvoicePage() {
   const { invoiceNumber } = Route.useParams();
   const [invoice, setInvoice] = useState<InvoiceData | null>(null);
+  const [receiptSettings, setReceiptSettings] = useState<ReceiptSettings>(() =>
+    getDefaultReceiptSettings(),
+  );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const invoiceRef = useRef<HTMLDivElement>(null);
@@ -74,12 +83,17 @@ function PublicInvoicePage() {
       setLoading(true);
       setError(null);
       try {
-        // Fetch purchase by invoice_number (no internal IDs)
-        const { data: purchase, error: pErr } = await supabase
-          .from("purchases")
-          .select("invoice_number, purchase_date, total_amount, overall_discount, payment_method, notes, customer_id, customers(customer_name, phone_number)")
-          .eq("invoice_number", invoiceNumber)
-          .single();
+        // Fetch public receipt settings in parallel with invoice lookup
+        const [loadedSettings, purchaseRes] = await Promise.all([
+          fetchReceiptSettings(true),
+          supabase
+            .from("purchases")
+            .select("invoice_number, purchase_date, total_amount, overall_discount, payment_method, notes, customer_id, customers(customer_name, phone_number)")
+            .eq("invoice_number", invoiceNumber)
+            .single(),
+        ]);
+        setReceiptSettings(loadedSettings);
+        const { data: purchase, error: pErr } = purchaseRes;
 
         if (pErr || !purchase) {
           setError("not_found");
@@ -168,7 +182,7 @@ function PublicInvoicePage() {
         ...a,
       })),
     };
-    const blob = await generateInvoicePDF(fullPurchase as any);
+    const blob = await generateInvoicePDF(fullPurchase as any, receiptSettings);
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -180,7 +194,7 @@ function PublicInvoicePage() {
   const handleShare = async () => {
     if (!invoice) return;
     const url = window.location.href;
-    const text = `Invoice ${invoice.invoice_number} from ${STORE.name} — ${fmtINR(invoice.total_amount)}`;
+    const text = `Invoice ${invoice.invoice_number} from ${receiptSettings.shop_name} — ${fmtINR(invoice.total_amount)}`;
     if (navigator.share) {
       try {
         await navigator.share({ title: `Invoice ${invoice.invoice_number}`, text, url });
@@ -400,18 +414,34 @@ function PublicInvoicePage() {
 
           {/* Header */}
           <div className="inv-header">
-            <img src={logoUrl} alt="AromaHut Logo" className="inv-logo" />
+            <img
+              src={receiptSettings.logo_url || logoUrl}
+              alt={`${receiptSettings.shop_name} Logo`}
+              className="inv-logo"
+              onError={(e) => {
+                (e.currentTarget as HTMLImageElement).src = logoUrl;
+              }}
+            />
             <div>
-              <div className="inv-store-name">{STORE.name}</div>
+              <div className="inv-store-name">{receiptSettings.shop_name}</div>
               <div className="inv-store-tag">{STORE.tagline} · {STORE.branchName}</div>
-              {(STORE.addressLineTop || STORE.addressLineBottom) && (
+              {getAddressLines(receiptSettings.address).length > 0 && (
                 <div className="inv-store-addr">
-                  {STORE.addressLineTop}
-                  {STORE.addressLineTop && STORE.addressLineBottom && <br />}
-                  {STORE.addressLineBottom}
+                  {getAddressLines(receiptSettings.address).map((line, idx) => (
+                    <span key={idx}>
+                      {idx > 0 && <br />}
+                      {line}
+                    </span>
+                  ))}
                 </div>
               )}
-              {STORE.phone && <div className="inv-store-phone">Phone: {STORE.phone}</div>}
+              {(receiptSettings.contact_number || receiptSettings.email) && (
+                <div className="inv-store-phone">
+                  {receiptSettings.contact_number ? `Phone: ${receiptSettings.contact_number}` : ""}
+                  {receiptSettings.contact_number && receiptSettings.email ? " · " : ""}
+                  {receiptSettings.email ? `Email: ${receiptSettings.email}` : ""}
+                </div>
+              )}
             </div>
           </div>
 
@@ -449,10 +479,10 @@ function PublicInvoicePage() {
               <div className="inv-cust-name">{invoice.customer_name}</div>
               {invoice.customer_phone && <div className="inv-cust-phone">Phone: {invoice.customer_phone}</div>}
             </div>
-            {STORE.gst && (
+            {receiptSettings.gst_number && (
               <div>
                 <div className="inv-meta-label">GST Number</div>
-                <div className="inv-meta-value">{STORE.gst}</div>
+                <div className="inv-meta-value">{receiptSettings.gst_number}</div>
               </div>
             )}
           </div>
@@ -521,10 +551,29 @@ function PublicInvoicePage() {
             <div className="inv-footer-text">
               Generated by AromaHut Purchase Tracker
             </div>
-            <div className="inv-thanks">Thank You for Shopping with Us!</div>
+            <div className="inv-thanks">
+              {receiptSettings.footer_message || "Thank You for Shopping with Us!"}
+            </div>
             <div className="inv-footer-text" style={{ marginTop: 12 }}>
-              {STORE.name} ({STORE.branchName}){STORE.addressLineBottom ? ` — ${STORE.addressLineBottom}` : ""}
-              {STORE.phone && <><br />Phone: {STORE.phone}</>}
+              {receiptSettings.shop_name}
+              {getAddressLines(receiptSettings.address).length > 0
+                ? ` — ${getAddressLines(receiptSettings.address).join(", ")}`
+                : ""}
+              {(receiptSettings.contact_number || receiptSettings.email) && (
+                <>
+                  <br />
+                  {[
+                    receiptSettings.contact_number
+                      ? `Phone: ${receiptSettings.contact_number}`
+                      : "",
+                    receiptSettings.email
+                      ? `Email: ${receiptSettings.email}`
+                      : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </>
+              )}
             </div>
           </div>
         </div>

@@ -9,9 +9,23 @@ import autoTable from "jspdf-autotable";
 import QRCode from "qrcode";
 import type { Purchase } from "@/lib/types";
 import { STORE } from "@/lib/store";
+import {
+  fetchReceiptSettings,
+  getAddressLines,
+  type ReceiptSettings,
+} from "@/lib/receipt-settings";
 import logoUrl from "@/assets/logo.png";
 
 export { STORE };
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
 // ─── HELPERS ─────────────────────────────────────────────────────────────────
 export function fmtDate(d: string): string {
@@ -32,58 +46,68 @@ export function fmtINR(n: number): string {
 }
 
 // ─── LOGO CACHE ──────────────────────────────────────────────────────────────
-let _logoCache: string | null = null;
+const _logoCache = new Map<string, string>();
 
-/** Original logo base64 — used for PDF and PNG invoices (color preserved) */
-export async function getLogoBase64(): Promise<string | null> {
-  if (_logoCache) return _logoCache;
+/** Original logo base64 (PNG) — used for PDF and PNG invoices (color preserved) */
+export async function getLogoBase64(customLogoUrl?: string): Promise<string | null> {
+  const targetUrl = customLogoUrl?.trim() || logoUrl;
+  const cached = _logoCache.get(targetUrl);
+  if (cached) return cached;
+
   try {
-    const res = await fetch(logoUrl);
+    if (customLogoUrl?.trim()) {
+      const pngDataUrl = await imageUrlToPngDataUrl(targetUrl);
+      if (pngDataUrl) {
+        _logoCache.set(targetUrl, pngDataUrl);
+        return pngDataUrl;
+      }
+      // Fallback to default bundled logo if custom URL fails to load
+      return getLogoBase64();
+    }
+
+    const res = await fetch(targetUrl);
     const blob = await res.blob();
     return await new Promise((resolve) => {
       const reader = new FileReader();
       reader.onloadend = () => {
-        _logoCache = reader.result as string;
-        resolve(_logoCache);
+        const result = reader.result as string;
+        _logoCache.set(targetUrl, result);
+        resolve(result);
       };
       reader.onerror = () => resolve(null);
       reader.readAsDataURL(blob);
     });
   } catch {
-    return null;
+    return customLogoUrl?.trim() ? getLogoBase64() : null;
   }
 }
 
 // ─── THERMAL-OPTIMIZED LOGO (Dedicated B&W asset for 203 DPI thermal printers) ──
-let _thermalLogoCache: string | null = null;
+const _thermalLogoCache = new Map<string, string>();
 
 /**
- * Thermal logo pipeline — USES DEDICATED PRE-MADE B&W LOGO.
- *
- * Why a separate asset instead of processing the gold logo?
- *   - The gold logo has thin strokes, gradients, and fine details that CANNOT
- *     survive grayscale→threshold conversion at 203 DPI.
- *   - A dedicated B&W logo with thick strokes and bold text prints perfectly
- *     on every cheap thermal printer (Epson, TVS, Rongta, XPrinter, POS-58).
+ * Thermal logo pipeline — USES DEDICATED PRE-MADE B&W LOGO (or custom shop logo).
  *
  * Pipeline:
- *  1. Load dedicated thermal logo (pure black, thick strokes, 1024px source)
+ *  1. Load custom company logo (if set) or dedicated thermal logo (1024px source)
  *  2. Draw onto canvas with white background (eliminate any transparency)
  *  3. Apply strict B&W threshold (no grey pixels survive)
  *  4. Export as lossless PNG base64 at 576px wide (203 DPI × 72mm)
  */
 import thermalLogoUrl from "@/assets/logo-thermal.png";
 
-export async function getThermalLogoBase64(): Promise<string | null> {
-  if (_thermalLogoCache) return _thermalLogoCache;
+export async function getThermalLogoBase64(customLogoUrl?: string): Promise<string | null> {
+  const targetUrl = customLogoUrl?.trim() || thermalLogoUrl;
+  const cached = _thermalLogoCache.get(targetUrl);
+  if (cached) return cached;
   try {
-    // ── Step 1: Load the dedicated thermal logo ──
+    // ── Step 1: Load the target thermal/company logo ──
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image();
       el.crossOrigin = "anonymous";
       el.onload = () => resolve(el);
       el.onerror = () => reject(new Error("Thermal logo load failed"));
-      el.src = thermalLogoUrl;
+      el.src = targetUrl;
     });
 
     const srcW = img.naturalWidth;
@@ -135,11 +159,12 @@ export async function getThermalLogoBase64(): Promise<string | null> {
     outCtx.putImageData(outData, 0, 0);
 
     // ── Step 5: Export lossless PNG ──
-    _thermalLogoCache = outCanvas.toDataURL("image/png");
-    return _thermalLogoCache;
+    const dataUrl = outCanvas.toDataURL("image/png");
+    _thermalLogoCache.set(targetUrl, dataUrl);
+    return dataUrl;
   } catch (err) {
     console.warn("[InvoiceService] Thermal logo processing failed:", err);
-    return null;
+    return customLogoUrl?.trim() ? getThermalLogoBase64() : null;
   }
 }
 
@@ -175,8 +200,36 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
+async function imageUrlToPngDataUrl(src: string): Promise<string | null> {
+  try {
+    const img = await loadImage(src);
+    const canvas = document.createElement("canvas");
+    canvas.width = img.naturalWidth || 256;
+    canvas.height = img.naturalHeight || 256;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0);
+    return canvas.toDataURL("image/png");
+  } catch {
+    return null;
+  }
+}
+
 // ─── PDF INVOICE ─────────────────────────────────────────────────────────────
-export async function generateInvoicePDF(purchase: Purchase): Promise<Blob> {
+export async function generateInvoicePDF(
+  purchase: Purchase,
+  customSettings?: ReceiptSettings,
+): Promise<Blob> {
+  const settings = customSettings ?? (await fetchReceiptSettings());
+  const addressLines = getAddressLines(settings.address);
+  const addressOneLine = addressLines.join(", ");
+  const contactLine = [
+    settings.contact_number ? `Phone: ${settings.contact_number}` : "",
+    settings.email ? `Email: ${settings.email}` : "",
+  ]
+    .filter(Boolean)
+    .join("  |  ");
+
   const doc = new jsPDF({ unit: "mm", format: "a4" });
   const pageW = doc.internal.pageSize.getWidth();
   const inv = purchase.invoice_number;
@@ -190,7 +243,7 @@ export async function generateInvoicePDF(purchase: Purchase): Promise<Blob> {
   doc.setFillColor(r, g, b);
   doc.rect(0, 0, pageW, 40, "F");
 
-  const logo = await getLogoBase64();
+  const logo = await getLogoBase64(settings.logo_url);
   if (logo) {
     try {
       doc.addImage(logo, "PNG", 12, 6, 28, 28);
@@ -203,13 +256,13 @@ export async function generateInvoicePDF(purchase: Purchase): Promise<Blob> {
   doc.setTextColor(255, 255, 255);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(18);
-  doc.text(STORE.name, textX, 17, textAlign);
+  doc.text(settings.shop_name, textX, 15, textAlign);
 
   doc.setFont("helvetica", "normal");
   doc.setFontSize(7.5);
-  if (STORE.addressOneLine) doc.text(STORE.addressOneLine, textX, 24, textAlign);
-  if (STORE.phone) doc.text("Phone: " + STORE.phone, textX, 29, textAlign);
-  if (STORE.gst) doc.text("GST: " + STORE.gst, textX, 34, textAlign);
+  if (addressOneLine) doc.text(addressOneLine, textX, 22, textAlign);
+  if (contactLine) doc.text(contactLine, textX, 27.5, textAlign);
+  if (settings.gst_number) doc.text("GST: " + settings.gst_number, textX, 33, textAlign);
 
   // Section label
   doc.setTextColor(50, 50, 50);
@@ -318,7 +371,12 @@ export async function generateInvoicePDF(purchase: Purchase): Promise<Blob> {
   doc.setFontSize(9.5);
   doc.setTextColor(r, g, b);
   doc.setFont("helvetica", "bold");
-  doc.text("Thank you for shopping with " + STORE.name + "!", pageW / 2, fy + 8, { align: "center" });
+  doc.text(
+    settings.footer_message || `Thank you for shopping with ${settings.shop_name}!`,
+    pageW / 2,
+    fy + 8,
+    { align: "center" },
+  );
 
   doc.setFontSize(7);
   doc.setTextColor(130);
@@ -327,7 +385,7 @@ export async function generateInvoicePDF(purchase: Purchase): Promise<Blob> {
 
   doc.setFontSize(8);
   doc.setTextColor(0);
-  doc.text("For: " + STORE.name, pageW - 15, fy + 26, { align: "right" });
+  doc.text("For: " + settings.shop_name, pageW - 15, fy + 26, { align: "right" });
   doc.setFont("helvetica", "bold");
   doc.text("Authorized Signatory", pageW - 15, fy + 32, { align: "right" });
 
@@ -335,7 +393,21 @@ export async function generateInvoicePDF(purchase: Purchase): Promise<Blob> {
 }
 
 // ─── PNG INVOICE (1200×1697 — A4 ratio at 144dpi) ───────────────────────────
-export async function generateInvoicePNG(purchase: Purchase): Promise<Blob> {
+export async function generateInvoicePNG(
+  purchase: Purchase,
+  customSettings?: ReceiptSettings,
+): Promise<Blob> {
+  const settings = customSettings ?? (await fetchReceiptSettings());
+  const addressLines = getAddressLines(settings.address);
+  const addressTop = addressLines.slice(0, 1).join(", ");
+  const addressRest = addressLines.slice(1).join(", ");
+  const contactLine = [
+    settings.contact_number ? `Phone: ${settings.contact_number}` : "",
+    settings.email ? `Email: ${settings.email}` : "",
+  ]
+    .filter(Boolean)
+    .join("  |  ");
+
   const W = 1200;
   const MARGIN = 72;
   const CONTENT_W = W - MARGIN * 2;
@@ -365,14 +437,14 @@ export async function generateInvoicePNG(purchase: Purchase): Promise<Blob> {
 
   // ── Header bar ──
   ctx.fillStyle = brandHex;
-  ctx.fillRect(0, 0, W, 200);
+  ctx.fillRect(0, 0, W, 210);
 
   // Logo
-  const logoB64 = await getLogoBase64();
+  const logoB64 = await getLogoBase64(settings.logo_url);
   if (logoB64) {
     try {
       const logoImg = await loadImage(logoB64);
-      ctx.drawImage(logoImg, MARGIN, 28, 130, 130);
+      ctx.drawImage(logoImg, MARGIN, 34, 130, 130);
     } catch { /* skip */ }
   }
 
@@ -381,14 +453,26 @@ export async function generateInvoicePNG(purchase: Purchase): Promise<Blob> {
   ctx.fillStyle = "#ffffff";
   ctx.textAlign = logoB64 ? "left" : "center";
   ctx.font = "bold 42px Helvetica, Arial, sans-serif";
-  ctx.fillText(STORE.name, hTextX, 75);
+  ctx.fillText(settings.shop_name, hTextX, 68);
 
   ctx.font = "22px Helvetica, Arial, sans-serif";
   ctx.fillStyle = "rgba(255,255,255,0.88)";
-  if (STORE.addressLineTop) ctx.fillText(STORE.addressLineTop, hTextX, 112);
-  if (STORE.addressLineBottom) ctx.fillText(STORE.addressLineBottom, hTextX, 140);
-  if (STORE.phone) ctx.fillText("Phone: " + STORE.phone, hTextX, 168);
-  if (STORE.gst) ctx.fillText("GST: " + STORE.gst, hTextX, 192);
+  let hy = 104;
+  if (addressTop) {
+    ctx.fillText(addressTop, hTextX, hy);
+    hy += 28;
+  }
+  if (addressRest) {
+    ctx.fillText(addressRest, hTextX, hy);
+    hy += 28;
+  }
+  if (contactLine) {
+    ctx.fillText(contactLine, hTextX, hy);
+    hy += 28;
+  }
+  if (settings.gst_number) {
+    ctx.fillText("GST: " + settings.gst_number, hTextX, hy);
+  }
 
   // ── TAX INVOICE label ──
   let cursor = 220;
@@ -567,13 +651,17 @@ export async function generateInvoicePNG(purchase: Purchase): Promise<Blob> {
   ctx.fillText("Terms and Conditions:", MARGIN, cursor);
   ctx.fillStyle = "#4b5563";
   ctx.font = "19px Helvetica, Arial, sans-serif";
-  ctx.fillText("Thank you for shopping with " + STORE.name + ".", MARGIN, cursor + 30);
+  ctx.fillText(
+    settings.footer_message || `Thank you for shopping with ${settings.shop_name}.`,
+    MARGIN,
+    cursor + 30,
+  );
   ctx.fillText("All goods once sold are non-refundable.", MARGIN, cursor + 56);
 
   ctx.textAlign = "right";
   ctx.fillStyle = "#111827";
   ctx.font = "20px Helvetica, Arial, sans-serif";
-  ctx.fillText("For: " + STORE.name, W - MARGIN, cursor);
+  ctx.fillText("For: " + settings.shop_name, W - MARGIN, cursor);
 
   ctx.strokeStyle = "#d1d5db";
   ctx.lineWidth = 1;
@@ -624,31 +712,33 @@ export async function generateInvoicePNG(purchase: Purchase): Promise<Blob> {
 }
 
 // ─── THERMAL RECEIPT (80mm — Production Optimized) ───────────────────────────
-export async function printThermalReceipt(purchase: Purchase): Promise<void> {
+export function buildThermalReceiptHtml(
+  purchase: Purchase,
+  settings: ReceiptSettings,
+  assets: { thermalLogo: string | null; qr: string | null },
+): string {
   const inv       = purchase.invoice_number;
   const items     = purchase.purchase_items ?? [];
   const custName  = purchase.customers?.customer_name ?? "Walk-in Customer";
   const custPhone = purchase.customers?.phone_number ?? "";
   const date      = fmtDate(purchase.purchase_date);
   const time      = fmtTime(purchase.purchase_date);
+  const addressLines = getAddressLines(settings.address);
   // Payment method string for thermal receipt
   const paymentsList = purchase.purchase_payments ?? [];
   let payHtml: string;
   if (purchase.payment_method === "Mixed" && paymentsList.length > 0) {
-    payHtml = paymentsList.map((pp) => `<div class="payrow">${pp.payment_method}: ${fmtINR(pp.amount)}</div>`).join("");
+    payHtml = paymentsList.map((pp) => `<div class="payrow">${escapeHtml(pp.payment_method)}: ${fmtINR(pp.amount)}</div>`).join("");
   } else {
-    payHtml = `<div class="payrow">Payment: ${purchase.payment_method ?? "Cash"}</div>`;
+    payHtml = `<div class="payrow">Payment: ${escapeHtml(purchase.payment_method ?? "Cash")}</div>`;
   }
 
-  // Preload assets before opening print window
-  // Use thermal-processed B&W logo (not the original color logo)
-  const thermalLogo = await getThermalLogoBase64();
-  const qr = await generateQRDataUrl(purchase);
+  const { thermalLogo, qr } = assets;
 
   // Logo: high-res B&W image with smooth rendering, or bold text fallback
   const logoHtml = thermalLogo
     ? `<img src="${thermalLogo}" alt="logo" class="receipt-logo" style="display:block;margin:0 auto 6px;width:240px;height:auto">`
-    : `<div style="font-size:16px;font-weight:900;color:#000;text-align:center;letter-spacing:0.5px;margin:4px 0 6px">${STORE.name}</div>`;
+    : `<div style="font-size:16px;font-weight:900;color:#000;text-align:center;letter-spacing:0.5px;margin:4px 0 6px">${escapeHtml(settings.shop_name)}</div>`;
 
   const qrHtml = qr
     ? `<img src="${qr}" alt="qr" class="receipt-qr" style="display:block;margin:4px auto 2px;width:150px;height:150px">`
@@ -660,8 +750,8 @@ export async function printThermalReceipt(purchase: Purchase): Promise<void> {
 
   const rows = items.map((it) => {
     const subtotal = it.quantity * it.unit_price;
-    let html = `<div class="iname">${it.product_name}</div>`;
-    if (it.variant_label) html += `<div class="ivariant">${it.variant_label}</div>`;
+    let html = `<div class="iname">${escapeHtml(it.product_name)}</div>`;
+    if (it.variant_label) html += `<div class="ivariant">${escapeHtml(it.variant_label)}</div>`;
     html += `<div class="irow"><span>${it.quantity} x ${fmtINR(it.unit_price)}</span><span class="iprice">${fmtINR(subtotal)}</span></div>`;
     return html;
   }).join("");
@@ -799,16 +889,18 @@ img {
 
 <div style="text-align:center">
   ${logoHtml}
-  <div class="sname">${STORE.name}</div>
-  ${STORE.addressLines.length > 0 ? `<div class="saddr">${STORE.addressLines.join("<br>")}</div>` : ""}
-  ${STORE.phone ? `<div class="sphone">Phone: ${STORE.phone}</div>` : ""}
+  <div class="sname">${escapeHtml(settings.shop_name)}</div>
+  ${addressLines.length > 0 ? `<div class="saddr">${addressLines.map(escapeHtml).join("<br>")}</div>` : ""}
+  ${settings.contact_number ? `<div class="sphone">Phone: ${escapeHtml(settings.contact_number)}</div>` : ""}
+  ${settings.email ? `<div class="sphone">Email: ${escapeHtml(settings.email)}</div>` : ""}
+  ${settings.gst_number ? `<div class="sphone">GSTIN: ${escapeHtml(settings.gst_number)}</div>` : ""}
 </div>
 
 <hr class="dash">
 
 <div class="mrow">
   <span class="mlabel">Invoice:</span>
-  <span class="invnum">${inv}</span>
+  <span class="invnum">${escapeHtml(inv)}</span>
 </div>
 <div class="mrow">
   <span>${date}</span>
@@ -817,8 +909,8 @@ img {
 
 <hr class="dash">
 
-<div class="crow"><span class="mlabel">Customer:</span> ${custName}</div>
-${custPhone ? `<div class="crow"><span class="mlabel">Phone:</span> ${custPhone}</div>` : ""}
+<div class="crow"><span class="mlabel">Customer:</span> ${escapeHtml(custName)}</div>
+${custPhone ? `<div class="crow"><span class="mlabel">Phone:</span> ${escapeHtml(custPhone)}</div>` : ""}
 
 <hr class="dash">
 
@@ -847,17 +939,21 @@ ${payHtml}
 
 <div style="text-align:center">
   ${qrHtml}
-  <div class="qrlabel">${inv}</div>
+  <div class="qrlabel">${escapeHtml(inv)}</div>
 </div>
 
 <hr class="dash">
 
-<div class="ftmain">Thank You! Visit Again</div>
+<div class="ftmain">${escapeHtml(settings.footer_message || "Thank You! Visit Again")}</div>
 <div class="ftsub">Computer-generated receipt</div>
 
 </body>
 </html>`;
 
+  return html;
+}
+
+export async function openThermalPrintWindow(html: string): Promise<void> {
   const w = window.open("", "_blank", "width=320,height=640");
   if (!w) return;
   w.document.write(html);
@@ -870,8 +966,11 @@ ${payHtml}
       (img) =>
         new Promise<void>((res) => {
           if (img.complete && img.naturalWidth > 0) return res();
-          img.onload  = () => res();
-          img.onerror = () => { img.style.display = "none"; res(); };
+          img.onload = () => res();
+          img.onerror = () => {
+            img.style.display = "none";
+            res();
+          };
         }),
     ),
   );
@@ -882,4 +981,68 @@ ${payHtml}
     w.print();
     w.onafterprint = () => w.close();
   }, 600);
+}
+
+export async function printThermalReceipt(
+  purchase: Purchase,
+  customSettings?: ReceiptSettings,
+): Promise<void> {
+  const settings = customSettings ?? (await fetchReceiptSettings());
+  const [thermalLogo, qr] = await Promise.all([
+    getThermalLogoBase64(settings.logo_url),
+    generateQRDataUrl(purchase),
+  ]);
+  const html = buildThermalReceiptHtml(purchase, settings, { thermalLogo, qr });
+  await openThermalPrintWindow(html);
+}
+
+export async function getThermalReceiptPreviewHtml(
+  settings: ReceiptSettings,
+): Promise<string> {
+  const samplePurchase: Purchase = {
+    id: "preview",
+    customer_id: "preview-customer",
+    invoice_number: "AH-PREVIEW-001",
+    total_amount: 1300,
+    payment_method: "UPI (UPI 1)",
+    notes: null,
+    purchase_date: new Date().toISOString(),
+    created_at: new Date().toISOString(),
+    customers: {
+      customer_name: "Sample Customer",
+      phone_number: "+91 98765 43210",
+    },
+    purchase_items: [
+      {
+        id: "preview-item-1",
+        purchase_id: "preview",
+        product_id: "preview-prod-1",
+        product_name: "Royal Oud",
+        variant_id: null,
+        variant_label: "50 ml",
+        quantity: 1,
+        unit_price: 800,
+        discount: 0,
+        total: 800,
+      },
+      {
+        id: "preview-item-2",
+        purchase_id: "preview",
+        product_id: "preview-prod-2",
+        product_name: "Musk Amber",
+        variant_id: null,
+        variant_label: "30 ml",
+        quantity: 1,
+        unit_price: 500,
+        discount: 0,
+        total: 500,
+      },
+    ],
+  };
+
+  const [thermalLogo, qr] = await Promise.all([
+    getThermalLogoBase64(settings.logo_url),
+    generateQRDataUrl(samplePurchase),
+  ]);
+  return buildThermalReceiptHtml(samplePurchase, settings, { thermalLogo, qr });
 }

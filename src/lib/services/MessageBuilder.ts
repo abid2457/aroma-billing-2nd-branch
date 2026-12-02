@@ -6,7 +6,12 @@
  */
 
 import type { Purchase } from "@/lib/types";
-import { STORE, fmtDate, fmtINR } from "./InvoiceService";
+import {
+  getAddressLines,
+  getDefaultReceiptSettings,
+  type ReceiptSettings,
+} from "@/lib/receipt-settings";
+import { fmtDate } from "./InvoiceService";
 
 export interface WhatsAppPayload {
   /** E.164 format phone number — e.g. 919876543210 */
@@ -37,14 +42,17 @@ export function formatPhoneE164(phone: string): string {
 export function buildMessageText(
   purchase: Purchase,
   invoiceImageUrl: string | null,
+  settings?: ReceiptSettings,
 ): string {
+  const s = settings ?? getDefaultReceiptSettings();
+  const addressLines = getAddressLines(s.address);
   const custName = purchase.customers?.customer_name ?? "Valued Customer";
   const inv = purchase.invoice_number;
   const date = fmtDate(purchase.purchase_date);
   const amount = purchase.total_amount;
 
   const lines: string[] = [
-    `Greetings from ${STORE.name}`,
+    `Greetings from ${s.shop_name}`,
     "",
     `Dear ${custName},`,
     "",
@@ -63,16 +71,18 @@ export function buildMessageText(
     "",
     `If you have any questions regarding your purchase, please contact us.`,
     "",
-    STORE.name,
+    s.shop_name,
     "",
-    ...STORE.addressLines,
-    ...(STORE.phone ? ["", "Phone:", STORE.phone] : []),
+    ...addressLines,
+    ...(s.contact_number ? ["", "Phone:", s.contact_number] : []),
+    ...(s.email ? ["Email:", s.email] : []),
+    ...(s.gst_number ? ["GST:", s.gst_number] : []),
     "",
-    `Thank you for shopping with ${STORE.name}.`,
+    s.footer_message || `Thank you for shopping with ${s.shop_name}.`,
     "",
     `Regards,`,
     "",
-    STORE.name,
+    s.shop_name,
   ];
 
   if (invoiceImageUrl) {
@@ -90,11 +100,12 @@ export function buildWhatsAppPayload(
   purchase: Purchase,
   invoiceImageUrl: string | null,
   invoicePdfUrl: string | null = null,
+  settings?: ReceiptSettings,
 ): WhatsAppPayload {
   const phone = purchase.customers?.phone_number ?? "";
   return {
     recipientPhone: formatPhoneE164(phone),
-    messageText: buildMessageText(purchase, invoiceImageUrl),
+    messageText: buildMessageText(purchase, invoiceImageUrl, settings),
     invoiceImageUrl,
     invoicePdfUrl,
     invoiceNumber: purchase.invoice_number,

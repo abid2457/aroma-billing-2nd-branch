@@ -13,6 +13,7 @@
 
 import { supabase } from "./supabase";
 import type { Purchase } from "./types";
+import { fetchReceiptSettings } from "./receipt-settings";
 
 // ─── SERVICE IMPORTS ─────────────────────────────────────────────────────────
 import {
@@ -111,11 +112,12 @@ export async function sendWhatsAppBill(purchase: Purchase): Promise<void> {
   if (!custPhone) return;
 
   const { toast } = await import("sonner");
+  const settings = await fetchReceiptSettings();
 
   // ── Step 1: Generate invoice PNG ──
   let pngBlob: Blob;
   try {
-    pngBlob = await generateInvoicePNG(purchase);
+    pngBlob = await generateInvoicePNG(purchase, settings);
   } catch (err) {
     console.error("[receipt] PNG generation failed:", err);
     toast.error("Unable to generate invoice image. Please try again.");
@@ -133,7 +135,7 @@ export async function sendWhatsAppBill(purchase: Purchase): Promise<void> {
     // Upload failed — offer local PDF download as fallback
     console.warn("[receipt] Upload failed — falling back to local download");
     try {
-      const pdfBlob = await generateInvoicePDF(purchase);
+      const pdfBlob = await generateInvoicePDF(purchase, settings);
       const localUrl = URL.createObjectURL(pdfBlob);
       const a = document.createElement("a");
       a.href = localUrl;
@@ -144,7 +146,7 @@ export async function sendWhatsAppBill(purchase: Purchase): Promise<void> {
   }
 
   // ── Step 3 + 4: Build payload and send ──
-  const payload = buildWhatsAppPayload(purchase, imageUrl);
+  const payload = buildWhatsAppPayload(purchase, imageUrl, null, settings);
   await sendWhatsAppMessage(payload);
 
   // ── Step 5: Audit log ──

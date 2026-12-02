@@ -9,10 +9,26 @@ export const STANDARD_PERFUME_PRICING: ReadonlyArray<{
   numericMl: number;
   selling_price: number;
 }> = [
+  { ml: "30 ml", numericMl: 30, selling_price: 600 },
+  { ml: "50 ml", numericMl: 50, selling_price: 900 },
+  { ml: "100 ml", numericMl: 100, selling_price: 1700 },
+];
+
+export const STANDARD_ATTAR_30_50_100_PRICING: ReadonlyArray<{
+  ml: string;
+  numericMl: number;
+  selling_price: number;
+}> = [
   { ml: "30 ml", numericMl: 30, selling_price: 500 },
   { ml: "50 ml", numericMl: 50, selling_price: 800 },
   { ml: "100 ml", numericMl: 100, selling_price: 1500 },
 ];
+
+export function getStandardPricingForCategory(category: string) {
+  return normalizeProductKey(category) === "perfumes"
+    ? STANDARD_PERFUME_PRICING
+    : STANDARD_ATTAR_30_50_100_PRICING;
+}
 
 /** Known spelling/short-name aliases matching existing Attars rows in Branch 2 catalog */
 export const ATTAR_NAME_ALIASES: Record<string, string> = {
@@ -41,6 +57,13 @@ export const ATTAR_NAME_ALIASES: Record<string, string> = {
 export interface ParsedPerfumeVariant {
   ml: string;
   selling_price: number;
+  hasExplicitPrice?: boolean;
+}
+
+export interface VariantPriceUpdate {
+  id: string;
+  ml: string;
+  selling_price: number;
 }
 
 export type ImportMatchStatus = "new" | "add_variants" | "complete";
@@ -51,6 +74,7 @@ export interface ParsedPerfumeProduct {
   selling_price: number;
   variants: ParsedPerfumeVariant[];
   missingVariants: ParsedPerfumeVariant[];
+  variantPriceUpdates: VariantPriceUpdate[];
   matchedExistingId?: string;
   matchedExistingName?: string;
   status: ImportMatchStatus;
@@ -65,6 +89,7 @@ export interface PerfumeImportResult {
   insertedProducts: number;
   updatedProducts: number;
   insertedVariants: number;
+  updatedVariants: number;
   skippedDuplicates: number;
 }
 
@@ -83,6 +108,7 @@ function cleanDisplayName(name: string): string {
 function parseSizeAndPrice(
   rawSize: string | undefined,
   rawPrice: string | undefined,
+  defaultCategory: string,
 ): ParsedPerfumeVariant | null {
   const sizeStr = (rawSize ?? "").trim();
   const numMatch = sizeStr.match(/(\d+(?:\.\d+)?)/);
@@ -93,15 +119,14 @@ function parseSizeAndPrice(
 
   const ml = `${numericMl} ml`;
   const parsedPrice = Number((rawPrice ?? "").replace(/[^\d.]/g, ""));
-  const standard = STANDARD_PERFUME_PRICING.find(
-    (p) => p.numericMl === numericMl,
-  );
-  const selling_price =
-    Number.isFinite(parsedPrice) && parsedPrice > 0
-      ? parsedPrice
-      : (standard?.selling_price ?? 500);
+  const hasExplicitPrice = Number.isFinite(parsedPrice) && parsedPrice > 0;
+  const pricingTable = getStandardPricingForCategory(defaultCategory);
+  const standard = pricingTable.find((p) => p.numericMl === numericMl);
+  const selling_price = hasExplicitPrice
+    ? parsedPrice
+    : (standard?.selling_price ?? pricingTable[0].selling_price);
 
-  return { ml, selling_price };
+  return { ml, selling_price, hasExplicitPrice };
 }
 
 function sortVariantsBySize(
@@ -338,12 +363,36 @@ function findMatchingExistingProduct(
   return undefined;
 }
 
+function applyCategoryDefaultsToVariants(
+  variants: ParsedPerfumeVariant[],
+  targetCategory: string,
+): ParsedPerfumeVariant[] {
+  const pricingTable = getStandardPricingForCategory(targetCategory);
+  return sortVariantsBySize(
+    variants.map((v) => {
+      if (v.hasExplicitPrice) return v;
+      const numericMl = parseFloat(v.ml);
+      const std = pricingTable.find((p) => p.numericMl === numericMl);
+      return std ? { ...v, selling_price: std.selling_price } : v;
+    }),
+  );
+}
+
 export function evaluatePerfumeImportMatches(
   items: ParsedPerfumeProduct[],
   existingProducts: Product[],
   targetCategory: string,
 ): ParsedPerfumeProduct[] {
+  const isPerfumeTarget = normalizeProductKey(targetCategory) === "perfumes";
+
   return items.map((item) => {
+    const resolvedVariants = applyCategoryDefaultsToVariants(
+      item.variants,
+      targetCategory,
+    );
+    const resolvedBasePrice = Math.min(
+      ...resolvedVariants.map((v) => v.selling_price),
+    );
     const matched = findMatchingExistingProduct(
       item.product_name,
       existingProducts,
@@ -354,27 +403,56 @@ export function evaluatePerfumeImportMatches(
       return {
         ...item,
         category: targetCategory,
+        selling_price: resolvedBasePrice,
+        variants: resolvedVariants,
         matchedExistingId: undefined,
         matchedExistingName: undefined,
-        missingVariants: item.variants,
+        missingVariants: resolvedVariants,
+        variantPriceUpdates: [],
         status: "new",
       };
     }
 
-    const existingMls = new Set(
-      (matched.product_variants ?? []).map((v) => normalizeVariantKey(v.ml)),
+    const existingByMl = new Map(
+      (matched.product_variants ?? []).map((v) => [
+        normalizeVariantKey(v.ml),
+        v,
+      ]),
     );
-    const missingVariants = item.variants.filter(
-      (v) => !existingMls.has(normalizeVariantKey(v.ml)),
+    const missingVariants = resolvedVariants.filter(
+      (v) => !existingByMl.has(normalizeVariantKey(v.ml)),
     );
+
+    const variantPriceUpdates: VariantPriceUpdate[] = [];
+    if (isPerfumeTarget) {
+      for (const v of resolvedVariants) {
+        const existingVar = existingByMl.get(normalizeVariantKey(v.ml));
+        if (
+          existingVar &&
+          Number(existingVar.selling_price) !== v.selling_price
+        ) {
+          variantPriceUpdates.push({
+            id: existingVar.id,
+            ml: existingVar.ml,
+            selling_price: v.selling_price,
+          });
+        }
+      }
+    }
+
+    const hasWork =
+      missingVariants.length > 0 || variantPriceUpdates.length > 0;
 
     return {
       ...item,
       category: targetCategory,
+      selling_price: resolvedBasePrice,
+      variants: resolvedVariants,
       matchedExistingId: matched.id,
       matchedExistingName: matched.product_name,
       missingVariants,
-      status: missingVariants.length > 0 ? "add_variants" : "complete",
+      variantPriceUpdates,
+      status: hasWork ? "add_variants" : "complete",
     };
   });
 }
@@ -438,7 +516,11 @@ export async function parsePerfumeSpreadsheet(
       grouped.set(key, entry);
     }
 
-    const parsedVariant = parseSizeAndPrice(row[sizeCol], row[priceCol]);
+    const parsedVariant = parseSizeAndPrice(
+      row[sizeCol],
+      row[priceCol],
+      suggestedCategory,
+    );
     if (parsedVariant) {
       entry.variantMap.set(parsedVariant.ml.toLowerCase(), parsedVariant);
     }
@@ -448,13 +530,15 @@ export async function parsePerfumeSpreadsheet(
     throw new Error("No perfume names found in the spreadsheet.");
   }
 
+  const defaultPricing = getStandardPricingForCategory(suggestedCategory);
   const baseItems: ParsedPerfumeProduct[] = [];
   for (const entry of grouped.values()) {
-    for (const std of STANDARD_PERFUME_PRICING) {
+    for (const std of defaultPricing) {
       if (!entry.variantMap.has(std.ml)) {
         entry.variantMap.set(std.ml, {
           ml: std.ml,
           selling_price: std.selling_price,
+          hasExplicitPrice: false,
         });
       }
     }
@@ -468,6 +552,7 @@ export async function parsePerfumeSpreadsheet(
       selling_price: basePrice,
       variants,
       missingVariants: variants,
+      variantPriceUpdates: [],
       status: "new",
     });
   }
@@ -496,7 +581,7 @@ export async function importPerfumesToDatabase(
   // 2. Re-check live DB products & variants right before writing to prevent duplicates
   const { data: liveProducts, error: fetchErr } = await supabase
     .from("products")
-    .select("id, product_name, category, product_variants(id, ml)");
+    .select("id, product_name, category, selling_price, product_variants(id, ml, selling_price)");
   if (fetchErr) throw fetchErr;
 
   const evaluated = evaluatePerfumeImportMatches(
@@ -535,6 +620,7 @@ export async function importPerfumesToDatabase(
   let insertedProducts = 0;
   let updatedProducts = 0;
   let insertedVariants = 0;
+  let updatedVariants = 0;
   const CHUNK_SIZE = 50;
 
   // 3. Insert brand-new products and their 30/50/100 ml variants
@@ -593,7 +679,7 @@ export async function importPerfumesToDatabase(
     }
   }
 
-  // 4. Attach missing 30/50/100 ml variants to existing products (zero duplicate products)
+  // 4. Attach missing variants & update mismatched prices on existing products (zero duplicate products)
   const existingVariantRows: Array<{
     product_id: string;
     ml: string;
@@ -602,7 +688,11 @@ export async function importPerfumesToDatabase(
   }> = [];
 
   for (const item of toUpdate) {
-    if (!item.matchedExistingId || item.missingVariants.length === 0) continue;
+    if (!item.matchedExistingId) continue;
+    const hasInserts = item.missingVariants.length > 0;
+    const hasPriceUpdates = item.variantPriceUpdates.length > 0;
+    if (!hasInserts && !hasPriceUpdates) continue;
+
     updatedProducts += 1;
     for (const v of item.missingVariants) {
       existingVariantRows.push({
@@ -611,6 +701,25 @@ export async function importPerfumesToDatabase(
         selling_price: v.selling_price,
         is_active: true,
       });
+    }
+
+    if (hasPriceUpdates) {
+      if (normalizeProductKey(category) === "perfumes") {
+        await supabase
+          .from("products")
+          .update({ selling_price: item.selling_price })
+          .eq("id", item.matchedExistingId);
+      }
+
+      const nowIso = new Date().toISOString();
+      for (const upd of item.variantPriceUpdates) {
+        const { error: updErr } = await supabase
+          .from("product_variants")
+          .update({ selling_price: upd.selling_price, updated_at: nowIso })
+          .eq("id", upd.id);
+        if (updErr) throw updErr;
+        updatedVariants += 1;
+      }
     }
   }
 
@@ -627,6 +736,7 @@ export async function importPerfumesToDatabase(
     insertedProducts,
     updatedProducts,
     insertedVariants,
+    updatedVariants,
     skippedDuplicates,
   };
 }

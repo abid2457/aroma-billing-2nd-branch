@@ -258,14 +258,17 @@ function ProductsPage() {
     try {
       const res = await importPerfumesToDatabase(importItems, importCategory);
       if (res.insertedProducts === 0 && res.updatedProducts === 0) {
-        toast.info(`All ${res.skippedDuplicates} items already have those sizes in ${importCategory}.`);
+        toast.info(`All ${res.skippedDuplicates} items are already up to date in ${importCategory}.`);
       } else {
         const parts: string[] = [];
         if (res.insertedProducts > 0) parts.push(`${res.insertedProducts} new products`);
         if (res.updatedProducts > 0) parts.push(`${res.updatedProducts} existing updated`);
+        const variantChanges: string[] = [];
+        if (res.insertedVariants > 0) variantChanges.push(`${res.insertedVariants} variants added`);
+        if (res.updatedVariants > 0) variantChanges.push(`${res.updatedVariants} prices updated`);
         toast.success(
-          `Saved ${parts.join(", ")} (${res.insertedVariants} variants in ${importCategory})` +
-            (res.skippedDuplicates > 0 ? ` · ${res.skippedDuplicates} already complete` : ""),
+          `Saved ${parts.join(", ")} (${variantChanges.join(", ")} in ${importCategory})` +
+            (res.skippedDuplicates > 0 ? ` · ${res.skippedDuplicates} already up to date` : ""),
         );
       }
       setImportOpen(false);
@@ -559,7 +562,7 @@ function ProductsPage() {
               )}
               {updateImportCount > 0 && (
                 <span className="rounded-full bg-blue-100 px-3 py-1 font-medium text-blue-800 dark:bg-blue-950/60 dark:text-blue-300">
-                  Add Sizes to Existing: {updateImportCount}
+                  Update Existing: {updateImportCount}
                 </span>
               )}
               {completeImportCount > 0 && (
@@ -618,7 +621,13 @@ function ProductsPage() {
                     <td className="px-3 py-2">
                       <div className="flex flex-wrap gap-1">
                         {(item.status === "add_variants"
-                          ? item.missingVariants
+                          ? [
+                              ...item.missingVariants,
+                              ...item.variantPriceUpdates.map((u) => ({
+                                ml: u.ml,
+                                selling_price: u.selling_price,
+                              })),
+                            ]
                           : item.variants
                         ).map((v) => (
                           <span
@@ -637,7 +646,11 @@ function ProductsPage() {
                         </span>
                       ) : item.status === "add_variants" ? (
                         <span className="text-[11px] font-medium text-blue-700 dark:text-blue-400">
-                          Existing · +{item.missingVariants.length} sizes
+                          {item.missingVariants.length > 0 && item.variantPriceUpdates.length > 0
+                            ? `Existing · +${item.missingVariants.length} / ${item.variantPriceUpdates.length} price upd`
+                            : item.variantPriceUpdates.length > 0
+                              ? `Update ${item.variantPriceUpdates.length} prices`
+                              : `Existing · +${item.missingVariants.length} sizes`}
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 text-[11px] font-medium text-green-700 dark:text-green-400">

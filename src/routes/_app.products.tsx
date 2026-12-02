@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useEffect, useState, useCallback } from "react";
-import { Search, Plus, Pencil, Trash2, ChevronLeft, ChevronRight, Package, TrendingUp, X } from "lucide-react";
+import { useEffect, useState, useCallback, useRef } from "react";
+import { Search, Plus, Pencil, Trash2, ChevronLeft, ChevronRight, Package, TrendingUp, X, Upload, CheckCircle2 } from "lucide-react";
 import { toast } from "sonner";
 import { AppHeader } from "@/components/app-header";
 import { Input } from "@/components/ui/input";
@@ -9,6 +9,11 @@ import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { fetchProducts, createProduct, updateProduct, deleteProduct, fetchCategories, upsertVariants } from "@/lib/data";
+import {
+  parsePerfumeSpreadsheet,
+  importPerfumesToDatabase,
+  type ParsedPerfumeProduct,
+} from "@/lib/perfume-import";
 import { formatINR } from "@/lib/types";
 import { supabase } from "@/lib/supabase";
 import type { Product, ProductVariant } from "@/lib/types";
@@ -49,6 +54,14 @@ function ProductsPage() {
   const [variants, setVariants] = useState<VariantForm[]>([emptyVariant()]);
   const [formError, setFormError] = useState("");
   const [saving, setSaving]     = useState(false);
+
+  // Excel import state
+  const [importOpen, setImportOpen]         = useState(false);
+  const [importFileName, setImportFileName] = useState("");
+  const [importItems, setImportItems]       = useState<ParsedPerfumeProduct[]>([]);
+  const [parsingImport, setParsingImport]   = useState(false);
+  const [importing, setImporting]           = useState(false);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -207,6 +220,50 @@ function ProductsPage() {
     catch (e: any) { toast.error(e?.message ?? "Error deleting"); }
   };
 
+  const handleImportFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    setParsingImport(true);
+    try {
+      const parsed = await parsePerfumeSpreadsheet(file, products);
+      setImportFileName(file.name);
+      setImportItems(parsed);
+      setImportOpen(true);
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Failed to read Excel file.");
+    } finally {
+      setParsingImport(false);
+    }
+  };
+
+  const handleConfirmImport = async () => {
+    setImporting(true);
+    try {
+      const res = await importPerfumesToDatabase(importItems);
+      if (res.insertedProducts === 0) {
+        toast.info(`All ${res.skippedDuplicates} perfumes already exist in your catalog.`);
+      } else {
+        toast.success(
+          `Imported ${res.insertedProducts} perfumes (${res.insertedVariants} variants)` +
+            (res.skippedDuplicates > 0 ? ` · ${res.skippedDuplicates} duplicates skipped` : ""),
+        );
+      }
+      setImportOpen(false);
+      setImportItems([]);
+      setPage(1);
+      await load();
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "Import failed.");
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const newImportCount = importItems.filter((item) => !item.alreadyExists).length;
+  const dupImportCount = importItems.length - newImportCount;
+
   return (
     <>
       <AppHeader title="Products" />
@@ -233,6 +290,23 @@ function ProductsPage() {
                 <option value="price">Sort: Price</option>
                 <option value="sold">Sort: Units Sold</option>
               </select>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept=".xlsx,.csv"
+                onChange={handleImportFileChange}
+                className="hidden"
+              />
+              <Button
+                type="button"
+                variant="outline"
+                disabled={parsingImport}
+                onClick={() => importInputRef.current?.click()}
+                className="h-10 rounded-xl"
+              >
+                <Upload className="mr-1.5 h-4 w-4" />
+                {parsingImport ? "Reading..." : "Import Excel"}
+              </Button>
               <Button onClick={openNew} className="h-10 rounded-xl text-primary-foreground" style={{ background: "var(--gradient-primary)" }}>
                 <Plus className="mr-1.5 h-4 w-4" /> Add Product
               </Button>
@@ -257,7 +331,9 @@ function ProductsPage() {
                 </thead>
                 <tbody className="divide-y">
                   {current.map((p) => {
-                    const activeVariants = (p.product_variants ?? []).filter((v) => v.is_active);
+                    const activeVariants = (p.product_variants ?? [])
+                      .filter((v) => v.is_active)
+                      .sort((a, b) => a.selling_price - b.selling_price);
                     return (
                       <tr key={p.id} className="transition-colors hover:bg-muted/30">
                         <td className="px-5 py-3.5">
@@ -437,6 +513,105 @@ function ProductsPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {/* ── Excel Import Preview Dialog ── */}
+      <Dialog open={importOpen} onOpenChange={setImportOpen}>
+        <DialogContent className="flex max-h-[90vh] flex-col rounded-2xl sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>Import Perfumes from Excel</DialogTitle>
+            <p className="text-xs text-muted-foreground">
+              {importFileName} · Grouped by perfume name with 30 ml, 50 ml, and 100 ml variants in{" "}
+              <span className="font-medium text-foreground">PERFUMES</span>
+            </p>
+          </DialogHeader>
+
+          <div className="flex flex-wrap items-center gap-2 py-1 text-xs">
+            <span className="rounded-full bg-accent px-3 py-1 font-medium text-accent-foreground">
+              Unique Perfumes: {importItems.length}
+            </span>
+            <span className="rounded-full bg-green-100 px-3 py-1 font-medium text-green-800 dark:bg-green-950/60 dark:text-green-300">
+              New to Add: {newImportCount}
+            </span>
+            {dupImportCount > 0 && (
+              <span className="rounded-full bg-amber-100 px-3 py-1 font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                Existing Skipped: {dupImportCount}
+              </span>
+            )}
+          </div>
+
+          <div className="min-h-0 flex-1 overflow-y-auto rounded-xl border">
+            <table className="w-full text-xs sm:text-sm">
+              <thead className="sticky top-0 bg-muted/80 text-[11px] uppercase tracking-wider text-muted-foreground backdrop-blur">
+                <tr>
+                  <th className="px-3 py-2 text-left font-medium">#</th>
+                  <th className="px-3 py-2 text-left font-medium">Perfume Name</th>
+                  <th className="px-3 py-2 text-left font-medium">Variants &amp; Pricing</th>
+                  <th className="px-3 py-2 text-right font-medium">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y">
+                {importItems.map((item, idx) => (
+                  <tr
+                    key={item.product_name}
+                    className={item.alreadyExists ? "bg-muted/30 opacity-70" : ""}
+                  >
+                    <td className="px-3 py-2 text-muted-foreground tabular-nums">{idx + 1}</td>
+                    <td className="px-3 py-2 font-medium">{item.product_name}</td>
+                    <td className="px-3 py-2">
+                      <div className="flex flex-wrap gap-1">
+                        {item.variants.map((v) => (
+                          <span
+                            key={v.ml}
+                            className="rounded border bg-muted/40 px-1.5 py-0.5 text-[11px] tabular-nums"
+                          >
+                            {v.ml}: ₹{v.selling_price}
+                          </span>
+                        ))}
+                      </div>
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      {item.alreadyExists ? (
+                        <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                          Duplicate · Skip
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-green-700 dark:text-green-400">
+                          <CheckCircle2 className="h-3 w-3" /> Ready
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <DialogFooter className="pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={importing}
+              onClick={() => setImportOpen(false)}
+              className="rounded-xl"
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              disabled={importing || newImportCount === 0}
+              onClick={handleConfirmImport}
+              className="rounded-xl text-primary-foreground"
+              style={{ background: "var(--gradient-primary)" }}
+            >
+              {importing
+                ? "Importing..."
+                : newImportCount === 0
+                  ? "No New Perfumes"
+                  : `Import ${newImportCount} Perfumes`}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   );
 }
